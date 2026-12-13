@@ -5,7 +5,11 @@ Windows-based ATMs — NCR Personas / APTRA in particular, but most checks apply
 XFS terminal (Diebold, Wincor, KAL).
 
 You copy one `.ps1` onto the terminal, run it, and walk away with a verbose log, a
-machine-readable findings file, and the evidence you need to write the report.
+machine-readable findings file, a scored security-baseline benchmark, a complete host
+inventory, a self-contained HTML report, and the evidence you need to write the report.
+
+With `-WindowsOnly` the same script assesses any Windows host, with every ATM check
+switched off.
 
 **Read-only by design.** The script never dispenses cash, never writes to an XFS device,
 and never changes system configuration.
@@ -18,7 +22,7 @@ and never changes system configuration.
 
 ## What it looks at
 
-Fifteen phases, each isolated so one failing check cannot abort the run.
+Seventeen phases, each isolated so one failing check cannot abort the run.
 
 | # | Phase | Why it matters on an ATM |
 |---|-------|--------------------------|
@@ -37,6 +41,8 @@ Fifteen phases, each isolated so one failing check cannot abort the run.
 | 13 | Disk encryption & boot integrity | BitLocker, TPM, Secure Boot, hibernation — the offline-attack chain |
 | 14 | Removable media & device control | USB storage policy, device-install restrictions, co-driver download, attached HID inventory |
 | 15 | Network exposure | Listening services, firewall, RDP/NLA, SMB signing, named pipes, egress segmentation |
+| 16 | **Security baseline benchmark** | About 300 PASS/FAIL controls with expected vs actual values and remediation, scored per section and per profile |
+| 17 | **Host enumeration** | Complete inventory: accounts, software, services, drivers, processes, tasks, autoruns, ports, shares, firewall rules, certificates, devices |
 
 ### The two findings that carry an ATM report
 
@@ -64,6 +70,15 @@ Everything else supports these:
 
 # In-service terminal: never touch the device layer, skip the slow disk walks
 .\Amrs-ATM-Automate-Script.ps1 -SkipXfsApi -Fast
+
+# Baseline benchmark only, open the HTML report when done
+.\Amrs-ATM-Automate-Script.ps1 -Phases 16 -OpenReport
+
+# Full host inventory only
+.\Amrs-ATM-Automate-Script.ps1 -AllowNonAdmin -Phases 17
+
+# Any Windows machine, no ATM content: baseline + enumeration
+.\Amrs-ATM-Automate-Script.ps1 -WindowsOnly
 ```
 
 ### Parameters
@@ -71,7 +86,10 @@ Everything else supports these:
 | Parameter | Effect |
 |-----------|--------|
 | `-OutputDir <path>` | Results location. Defaults to `.\Amrs Output`, falling back to `%TEMP%` if that is read-only (e.g. a write-protected USB stick) |
-| `-Phases 1,2,9` | Run a subset. Default is all fifteen |
+| `-Phases 1,2,9` | Run a subset. Default is all seventeen |
+| `-WindowsOnly` | Assess a plain Windows host: phases 16 and 17 by default, ATM-only phases (1,3,6,7,8,9,10,11,14) and ATM-profile controls dropped even if requested |
+| `-NoHtml` | Do not write the HTML report |
+| `-OpenReport` | Open the HTML report in the default browser at the end |
 | `-NoRedact` | Write PANs and secrets **unmasked**. Off by default |
 | `-Fast` | Skip the deep recursive filesystem scans in phases 5 and 6 |
 | `-SkipXfsApi` | Registry-only XFS assessment; no `Add-Type`, no device calls |
@@ -93,12 +111,17 @@ Everything else supports these:
 
 ```
 Amrs Output/Run_2026-10-04_12-37-07/
-├── ATM-Assessment.log      # full verbose log, UTF-8
-├── findings.json           # structured findings for the report pipeline
-├── findings.csv            # same, spreadsheet-friendly
-├── Radmin-Registry.reg     # registry export
-├── Radmin-hashes.txt       # hashcat-ready candidate lines
-└── blobs/                  # complete binary evidence, never truncated
+├── ATM-Assessment.log           # full verbose log, UTF-8
+├── ATM-Assessment-Report.html   # self-contained report (Windows-Baseline-Report.html with -WindowsOnly)
+├── findings.json                # structured findings + benchmark summary + every control
+├── findings.csv                 # findings, spreadsheet-friendly
+├── controls.csv                 # every baseline control: expected, actual, status, remediation
+├── enumeration.json             # the full host inventory, one object per table
+├── enumeration.txt              # the same inventory as readable fixed-width tables
+├── enumeration/                 # one CSV per inventory table
+├── Radmin-Registry.reg          # registry export
+├── Radmin-hashes.txt            # hashcat-ready candidate lines
+└── blobs/                       # complete binary evidence, never truncated
 ```
 
 The run directory ACL is set to the current user and Administrators, with inheritance
@@ -116,6 +139,87 @@ fleet without the plaintext ever reaching disk.
 
 This matters: without it the assessment output is itself cardholder data sitting on a
 production terminal. Use `-NoRedact` only when you have somewhere safe to put the result.
+
+---
+
+## Security baseline benchmark (phase 16)
+
+Phase 16 checks the host against a hardening baseline, one control at a time. Every
+control records what was **expected**, what was **actually** found, a **status** and the
+**remediation**. The checks are read-only: policy is read with `secedit /export` and
+`auditpol /backup` into temporary files, and from the registry, WMI and service state.
+
+| Section | Covers |
+|---|---|
+| 1 Account policies | Password and lockout policy |
+| 2 User rights | Every privilege that matters: who holds it vs who should |
+| 3 Security options | LSA, SMB signing, NTLM, UAC, anonymous access, logon UI |
+| 4 Services | Remote and legacy services that should be off |
+| 5 Firewall | Profile state, default actions, logging |
+| 6 Audit policy | Advanced audit subcategories |
+| 7 Network | LLMNR, mDNS, NetBIOS node type, source routing, ICMP redirects, insecure SMB guest logons, SMBv1, hardened UNC paths |
+| 8 System & logon | WDigest, LSA protection, Credential Guard, SEHOP, AutoPlay/AutoRun, installer elevation, logon UI, Print Spooler, DEP, event log sizes |
+| 9 Components | Remote Assistance, Remote Desktop, WinRM, PowerShell logging, Microsoft Defender, Windows Update |
+| 10 Endpoint hardening | Support lifecycle, patch age, disk encryption, TPM, Secure Boot, DMA protection, accessibility-binary hijacks, remote-access agents, PowerShell 2.0, unquoted and writable service paths, writable PATH |
+| 11 ATM platform | Whitelisting, USB and device-install control, RDP, shell replacement, egress, hibernation, pagefile and crash dumps, Bluetooth/WLAN (skipped with `-WindowsOnly`) |
+| 12 ATM physical & manual | Items a person must verify: BIOS password, boot order, dispenser protection, top-box lock, EPP, host-link encryption, anti-skimming, sealed ports (skipped with `-WindowsOnly`) |
+
+**Statuses.** `PASS`, `FAIL`, `WARN` (partially met), `MANUAL` (verify by hand), `N/A`
+(does not apply to this host) and `ERROR` (could not be read, usually because the run was
+not elevated).
+
+**Profiles.** `L1` is the baseline every host should meet, `L2` is defence in depth and
+`ATM` is the ATM profile (PCI ATM Security Guidelines and vendor hardening practice).
+
+**Scoring.** `Score = (PASS + 0.5 x WARN) / (PASS + FAIL + WARN)`. MANUAL, N/A and ERROR
+are reported but never scored. The weighted score weights each control by severity
+(Critical x10, High x5, Medium x3, Low x1). The risk level is driven by what failed: any
+failed Critical control or Critical finding makes it `CRITICAL`, whatever the percentage.
+
+This is a self-assessment against widely used Windows hardening guidance. It is not a
+certification, and the control IDs are this tool's own numbering.
+
+## Host enumeration (phase 17)
+
+Phase 17 records the whole host, with nothing sampled or truncated, as tables in the HTML
+report (collapsible, with a filter box) and as `enumeration.json`, `enumeration.txt` and
+one CSV per table:
+
+- **System:** host summary (OS, build, firmware, Secure Boot, VBS, WDAC, RDP, Defender),
+  volumes with BitLocker state, hotfixes, installed software (64-bit, 32-bit and per-user),
+  optional features, PowerShell and .NET runtimes, applied GPOs
+- **Accounts:** local users with flags, last logon and password age; every local group and
+  its members; user profiles; Credential Manager targets
+- **Network:** adapters, listening ports and TCP connections mapped to processes, routes,
+  ARP, hosts file, shares, mapped drives, known networks, proxy settings, enabled firewall rules
+- **Services & processes:** services and kernel drivers with binary paths and publisher,
+  running processes with command lines, every scheduled task with its action and account
+- **Persistence:** Run keys, Winlogon, AppInit, IFEO, SilentProcessExit, LSA packages,
+  BootExecute, print monitors, time providers, netsh helpers, cmd AutoRun, Active Setup,
+  Startup folders, WMI event subscriptions
+- **Security:** security products and EDR/logging agents, Defender exclusions,
+  certificates, event log sizes
+- **Devices:** every Plug and Play device, USB storage history, shadow copies
+- **Files & environment:** PATH directories and who can write them, environment variables,
+  credential stores and secret-bearing files
+
+Command lines, environment values and task arguments go through the same redaction as the
+rest of the output. Credential stores (unattend files, saved sessions, browser login
+databases, SSH keys, cloud CLI credentials) are reported by **presence and size only**:
+their contents are never read into the output.
+
+## Windows-only mode
+
+`-WindowsOnly` turns the script into a general Windows assessment. With no `-Phases` it
+runs phases 16 and 17. ATM-only phases and ATM-profile controls are dropped even if you
+list them; the generic phases (2, 4, 5, 12, 13, 15) can still be added with `-Phases`.
+The report is titled for a Windows host and written as `Windows-Baseline-Report.html`.
+
+## Severity colours
+
+The console and the HTML report use one scale: **Critical** dark red, **High** red,
+**Medium** dark yellow, **Low** light yellow, **Info** blue. On a VT-capable console the
+exact colours are used; elsewhere the nearest console colour is.
 
 ---
 
