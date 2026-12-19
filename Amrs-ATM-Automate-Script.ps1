@@ -1,12 +1,17 @@
 <#
 .SYNOPSIS
-    Amr's ATM Assessment - v2.0
+    Amr's ATM Assessment - v2.1
     NCR Personas / APTRA ATM security assessment automation (Windows).
 
 .DESCRIPTION
     Single-file PowerShell collector for AUTHORISED ATM penetration tests.
-    Runs 15 phases, writes a verbose human log, a machine-readable findings
-    JSON/CSV, and (optionally) crackable Radmin hash lines.
+    Runs 17 phases, writes a verbose human log, a machine-readable findings
+    JSON/CSV, a security-baseline benchmark (controls CSV) with PASS/FAIL per
+    control, a full host enumeration (JSON, TXT and one CSV per table), a
+    self-contained HTML report, and (optionally) crackable Radmin hash lines.
+
+    -WindowsOnly assesses the host as a plain Windows machine: every ATM
+    phase and ATM-profile control is switched off.
 
     Phases
       1  Host context & NCR/APTRA software inventory
@@ -24,6 +29,8 @@
       13 Disk encryption & boot integrity
       14 Removable media & device control
       15 Network exposure
+      16 Security baseline benchmark (Windows L1/L2 + ATM profile)
+      17 Host enumeration (full inventory, nothing sampled)
 
 .PARAMETER OutputDir
     Where to write results. Defaults to ".\Amrs Output" next to the script,
@@ -56,6 +63,20 @@
     Run without local administrator. Useful and encouraged: it shows what a
     kiosk-level or terminal-user attacker can actually reach.
 
+.PARAMETER WindowsOnly
+    Assess the host as a plain Windows machine, with no ATM content at all.
+    Runs the Windows sections of the baseline benchmark (phase 16, sections
+    1-10) and the full host enumeration (phase 17). ATM-only phases
+    (1,3,6,7,8,9,10,11,14) and ATM-profile controls are dropped even if
+    requested; generic phases (2,4,5,12,13,15) can still be added explicitly
+    with -Phases.
+
+.PARAMETER NoHtml
+    Do not write the HTML report.
+
+.PARAMETER OpenReport
+    Open the HTML report in the default browser when the run finishes.
+
 .EXAMPLE
     .\Amrs-ATM-Automate-Script.ps1
     Full assessment, secrets masked, results under '.\Amrs Output\Run_<ts>'.
@@ -68,10 +89,24 @@
     .\Amrs-ATM-Automate-Script.ps1 -AllowNonAdmin -Phases 11,12
     What a kiosk-level attacker sees: lockdown posture and privesc surface.
 
+.EXAMPLE
+    .\Amrs-ATM-Automate-Script.ps1 -Phases 16 -OpenReport
+    Security baseline only (Windows + ATM profile), HTML report opened at the end.
+
+.EXAMPLE
+    .\Amrs-ATM-Automate-Script.ps1 -AllowNonAdmin -Phases 17
+    Host enumeration only: services, drivers, processes, tasks, autoruns,
+    ports, shares, firewall rules, accounts, software, certificates and
+    devices, in the report and as enumeration.json / .txt / CSV.
+
+.EXAMPLE
+    .\Amrs-ATM-Automate-Script.ps1 -WindowsOnly
+    Plain Windows baseline for a non-ATM host: no XFS, journal, kiosk or ATM controls.
+
 .NOTES
     Author  : Amr Kadry
     Target  : NCR Personas / APTRA ATMs (Windows Embedded / IoT / 7 / 10)
-    Version : 2.0
+    Version : 2.1
 
     AUTHORISED TESTING ONLY. Read-only by design: this script never dispenses
     cash, never writes to an XFS device, and never changes system configuration.
@@ -80,13 +115,16 @@
 [CmdletBinding()]
 param(
     [string]   $OutputDir,
-    [int[]]    $Phases = (1..15),
+    [int[]]    $Phases = (1..17),
     [switch]   $NoRedact,
     [switch]   $Fast,
     [switch]   $SkipXfsApi,
     [switch]   $ProveCdmLock,
     [switch]   $Relaunch32,
     [switch]   $AllowNonAdmin,
+    [switch]   $WindowsOnly,
+    [switch]   $NoHtml,
+    [switch]   $OpenReport,
     [switch]   $Force,
     [int]      $MaxScanSeconds = 180,
     [int]      $MaxScanFiles   = 20000
@@ -95,6 +133,20 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'   # progress bars are painfully slow on ATM-class CPUs
 $script:ExitCode       = 0
+$script:ToolName       = "Amr's ATM Assessment"
+$script:ToolVersion    = '2.1'
+
+# Windows-only mode: assess the host as a plain Windows machine. ATM-only
+# phases are removed even when listed; with no -Phases, the baseline and the
+# host enumeration run.
+$script:AtmOnlyPhases = @(1, 3, 6, 7, 8, 9, 10, 11, 14)
+$script:DroppedPhases = @()
+if ($WindowsOnly) {
+    if (-not $PSBoundParameters.ContainsKey('Phases')) { $Phases = @(16, 17) }
+    $script:DroppedPhases = @($Phases | Where-Object { $script:AtmOnlyPhases -contains $_ })
+    $Phases = @($Phases | Where-Object { $script:AtmOnlyPhases -notcontains $_ })
+    if ($Phases.Count -eq 0) { $Phases = @(16, 17) }
+}
 
 # ============================================================
 #  BITNESS RELAUNCH (before anything else touches the system)
@@ -150,6 +202,8 @@ New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
 $LogFile    = Join-Path $RunDir 'ATM-Assessment.log'
 $JsonFile   = Join-Path $RunDir 'findings.json'
 $CsvFile    = Join-Path $RunDir 'findings.csv'
+$ControlsCsv = Join-Path $RunDir 'controls.csv'
+$HtmlFile   = Join-Path $RunDir $(if ($WindowsOnly) { 'Windows-Baseline-Report.html' } else { 'ATM-Assessment-Report.html' })
 $RadminReg  = Join-Path $RunDir 'Radmin-Registry.reg'
 $RadminHash = Join-Path $RunDir 'Radmin-hashes.txt'
 $BlobDir    = Join-Path $RunDir 'blobs'
@@ -177,20 +231,37 @@ try {
 $script:Writer = New-Object System.IO.StreamWriter($LogFile, $false, (New-Object System.Text.UTF8Encoding($true)))
 $script:Writer.AutoFlush = $true
 
+# Severity colours for findings and failed controls: Critical dark red, High
+# red, Medium dark yellow, Low light yellow, Info blue. A VT-capable console gets
+# exact RGB (the stock PowerShell console remaps DarkYellow to near-white);
+# anything else gets the nearest ConsoleColor.
+$script:SevConsole = @{ CRITICAL = 'DarkRed'; HIGH = 'Red'; MEDIUM = 'DarkYellow'; LOW = 'Yellow'; INFO = 'Blue' }
+$script:SevRgb     = @{ CRITICAL = '197;15;31'; HIGH = '231;72;86'; MEDIUM = '193;156;0'; LOW = '249;241;165'; INFO = '59;120;255' }
+$script:UseVt      = $false
+try { $script:UseVt = ($host.Name -eq 'ConsoleHost') -and [bool]$host.UI.SupportsVirtualTerminal -and -not [Console]::IsOutputRedirected } catch { }
+
 function Write-Log {
-    param([string]$Message, [string]$Level = 'INFO')
+    param([string]$Message, [string]$Level = 'INFO', [string]$Severity)
     $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'HH:mm:ss'), $Level.PadRight(8), $Message
-    $colour = switch ($Level) {
-        'CRITICAL' { 'Red' }
-        'HIGH'     { 'Red' }
-        'WARNING'  { 'Yellow' }
-        'SUCCESS'  { 'Green' }
-        'SECTION'  { 'Cyan' }
-        'VERBOSE'  { 'DarkGray' }
-        'ERROR'    { 'Magenta' }
-        default    { 'Gray' }
+    $sev = if ($Severity) { $Severity.ToUpper() } elseif ($Level -match '^(CRITICAL|HIGH|MEDIUM|LOW)$') { $Level.ToUpper() } else { '' }
+    if ($sev -and $script:SevConsole.ContainsKey($sev)) {
+        if ($script:UseVt) {
+            $e = [string][char]27
+            Write-Host ($e + '[38;2;' + $script:SevRgb[$sev] + 'm' + $line + $e + '[0m')
+        } else {
+            Write-Host $line -ForegroundColor $script:SevConsole[$sev]
+        }
+    } else {
+        $colour = switch ($Level) {
+            'WARNING'  { 'Yellow' }
+            'SUCCESS'  { 'Green' }
+            'SECTION'  { 'Cyan' }
+            'VERBOSE'  { 'DarkGray' }
+            'ERROR'    { 'Magenta' }
+            default    { 'Gray' }
+        }
+        Write-Host $line -ForegroundColor $colour
     }
-    Write-Host $line -ForegroundColor $colour
     $script:Writer.WriteLine($line)
 }
 
@@ -239,13 +310,7 @@ function Add-Finding {
         Ref         = $Ref
         Observed    = (Get-Date -Format 's')
     })
-    $lvl = switch ($Severity) {
-        'CRITICAL' { 'CRITICAL' }
-        'HIGH'     { 'HIGH' }
-        'MEDIUM'   { 'WARNING' }
-        default    { 'INFO' }
-    }
-    Write-Log ('[FINDING/{0}] {1}' -f $Severity, $Title) $lvl
+    Write-Log ('[FINDING/{0}] {1}' -f $Severity, $Title) $Severity -Severity $Severity
     if ($Detail)   { Write-Log ('    ' + $Detail) 'VERBOSE' }
     if ($Evidence) { Write-Log ('    evidence: ' + $Evidence) 'VERBOSE' }
 }
@@ -497,8 +562,8 @@ function Invoke-Phase {
 $header = @"
 ###############################################################
 #                                                             #
-#   Amr's ATM Assessment  v2.0                                #
-#   NCR Personas / APTRA security assessment                  #
+#   $(('{0}  v{1}' -f $script:ToolName, $script:ToolVersion).PadRight(58))#
+#   $($(if ($WindowsOnly) { 'Windows baseline assessment (ATM checks off)' } else { 'NCR Personas / APTRA security assessment' }).PadRight(58))#
 #                                                             #
 #   Date      : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
 #   Host      : $env:COMPUTERNAME
@@ -529,6 +594,10 @@ Write-Log "Administrator    : $script:IsAdmin" $(if ($script:IsAdmin) { 'SUCCESS
 Write-Log "SYSTEM           : $script:IsSystem"
 Write-Log "Language mode    : $($ExecutionContext.SessionState.LanguageMode)"
 Write-Log "Phases selected  : $($Phases -join ',')"
+if ($WindowsOnly) {
+    Write-Log 'Mode             : Windows only - ATM phases and ATM-profile controls are off' 'WARNING'
+    if ($script:DroppedPhases.Count) { Write-Log "ATM phases dropped: $($script:DroppedPhases -join ',')" 'WARNING' }
+}
 if ($Fast) { Write-Log 'Fast mode: deep filesystem scans will be skipped.' 'WARNING' }
 
 # Language mode is checked up front, not in the last phase: it decides whether
@@ -575,7 +644,7 @@ Invoke-Phase 1 'HOST CONTEXT & NCR SOFTWARE INVENTORY' {
             $newest = [datetime]$hf[0].InstalledOn
             $ageDays = [int]((Get-Date) - $newest).TotalDays
             Write-Log ("  Most recent patch : {0:yyyy-MM-dd} ({1} days ago)  [{2}]" -f $newest, $ageDays, $hf[0].HotFixID)
-            foreach ($h in ($hf | Select-Object -First 10)) {
+            foreach ($h in $hf) {
                 Write-Log ('    {0}  {1:yyyy-MM-dd}' -f $h.HotFixID, [datetime]$h.InstalledOn) 'VERBOSE'
             }
             if ($ageDays -gt 180) {
@@ -615,7 +684,7 @@ Invoke-Phase 1 'HOST CONTEXT & NCR SOFTWARE INVENTORY' {
     foreach ($p in $ncrPaths) {
         if (Test-Path $p) {
             Write-Log "  [FOUND] $p" 'SUCCESS'
-            foreach ($item in (Get-ChildItem $p -ErrorAction SilentlyContinue | Select-Object -First 20)) {
+            foreach ($item in (Get-ChildItem $p -Force -ErrorAction SilentlyContinue)) {
                 Write-Log ('      {0}   {1}' -f $item.Name, $item.LastWriteTime) 'VERBOSE'
             }
             $weak = Get-WeakAcl $p
@@ -1524,7 +1593,7 @@ Invoke-Phase 8 'XFS REGISTRY, SERVICE-PROVIDER INTEGRITY & TRACING' {
     $traceHits = @()
     foreach ($root in @('HKLM:\SOFTWARE\XFS', 'HKLM:\SOFTWARE\WOW6432Node\XFS')) {
         if (-not (Test-Path $root)) { continue }
-        foreach ($k in (Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue | Select-Object -First 400)) {
+        foreach ($k in (Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue)) {
             foreach ($v in (Get-RegValues "$($k.PSPath)")) {
                 if ($v.Name -notmatch '(?i)trace|log(file|path|level)?$|debug') { continue }
                 if ("$($v.Value)" -in @('', '0')) { continue }
@@ -1535,7 +1604,7 @@ Invoke-Phase 8 'XFS REGISTRY, SERVICE-PROVIDER INTEGRITY & TRACING' {
     }
     if ($traceHits) {
         Add-Finding -Severity 'HIGH' -Title 'XFS tracing or debug logging appears to be enabled' `
-            -Detail (($traceHits | Select-Object -First 10) -join '; ') `
+            -Detail ($traceHits -join '; ') `
             -Evidence (($traceHits | Select-Object -First 6) -join ' | ') `
             -Impact 'XFS traces record the command and data stream between the application and the card reader and PIN pad, which can include full track data. Enabled tracing turns the terminal disk into a cardholder-data store.' `
             -Remediation 'Disable XFS tracing on production terminals, purge existing trace files, and gate tracing behind a maintenance mode.' `
@@ -1545,7 +1614,7 @@ Invoke-Phase 8 'XFS REGISTRY, SERVICE-PROVIDER INTEGRITY & TRACING' {
     # Existing trace/log files in the usual places
     foreach ($d in @('C:\XFS', 'C:\WOSA\XFS', 'C:\NCR\Trace', 'C:\NCR\Logs', (Join-Path $env:SystemRoot 'Temp'))) {
         if (-not (Test-Path $d)) { continue }
-        $tf = Get-ChildItem -Path $d -Include '*.log', '*.trc', '*.trace' -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 50
+        $tf = Get-ChildItem -Path $d -Include '*.log', '*.trc', '*.trace' -Recurse -Force -ErrorAction SilentlyContinue
         foreach ($f in $tf) { Write-Log ('  [trace file] {0}  {1:N0} KB  {2}' -f $f.FullName, ($f.Length / 1KB), $f.LastWriteTime) 'VERBOSE' }
     }
 }
@@ -2002,7 +2071,7 @@ Invoke-Phase 10 'APPLICATION WHITELISTING & ENDPOINT SECURITY' {
             try {
                 $o = & $exe $sub[0] $sub[1] 2>&1
                 Write-Log ("  sadmin $($sub -join ' '):") 'VERBOSE'
-                foreach ($line in ($o | Select-Object -First 60)) { Write-Log ('    ' + "$line") 'VERBOSE' }
+                foreach ($line in $o) { Write-Log ('    ' + "$line") 'VERBOSE' }
                 if ($sub[0] -eq 'updaters') {
                     $risky = $o | Select-String -Pattern '(?i)cmd\.exe|powershell|wscript|cscript|rundll32|mshta|regsvr32|msiexec|python|java\.exe'
                     if ($risky) {
@@ -2155,7 +2224,7 @@ Invoke-Phase 11 'KIOSK / LOCKDOWN BREAKOUT POSTURE' {
 
     if (Test-Path $kfRoot) {
         $enabled = @(); $disabled = @()
-        foreach ($sub in (Get-ChildItem $kfRoot -Recurse -ErrorAction SilentlyContinue | Select-Object -First 300)) {
+        foreach ($sub in (Get-ChildItem $kfRoot -Recurse -ErrorAction SilentlyContinue)) {
             foreach ($v in (Get-RegValues "$($sub.PSPath)")) {
                 if ($v.Name -notmatch '(?i)enabled') { continue }
                 if ("$($v.Value)" -eq '1') { $enabled += $sub.PSChildName } else { $disabled += $sub.PSChildName }
@@ -2380,7 +2449,7 @@ Invoke-Phase 12 'LOCAL PRIVILEGE-ESCALATION SURFACE' {
             }
         }
     } else {
-        foreach ($line in (schtasks /query /fo LIST /v 2>&1 | Select-String 'TaskName|Run As User' | Select-Object -First 80)) { Write-Log ('  ' + "$line".Trim()) 'VERBOSE' }
+        foreach ($line in (schtasks /query /fo LIST /v 2>&1 | Select-String 'TaskName|Run As User')) { Write-Log ('  ' + "$line".Trim()) 'VERBOSE' }
     }
 
     Write-SubBanner 'Credential Exposure in LSASS'
@@ -2420,7 +2489,7 @@ Invoke-Phase 12 'LOCAL PRIVILEGE-ESCALATION SURFACE' {
             -Ref 'CWE-522'
     }
     if ($script:IsAdmin) {
-        $shadows = & vssadmin.exe list shadows 2>&1 | Select-String 'Shadow Copy Volume|Creation Time' | Select-Object -First 20
+        $shadows = & vssadmin.exe list shadows 2>&1 | Select-String 'Shadow Copy Volume|Creation Time'
         if ($shadows) { foreach ($l in $shadows) { Write-Log ('  ' + "$l".Trim()) 'VERBOSE' } }
         else { Write-Log '  No volume shadow copies present.' 'VERBOSE' }
     }
@@ -2582,8 +2651,8 @@ Invoke-Phase 14 'REMOVABLE MEDIA & DEVICE CONTROL' {
 
     Write-SubBanner 'Attached Device Inventory'
     $pnp = Get-Wmi 'Win32_PnPEntity'
-    foreach ($d in ($pnp | Where-Object { "$($_.PNPDeviceID)" -match '^USB' } | Select-Object -First 60)) {
-        Write-Log ('  [USB] {0,-46} {1}' -f ("$($d.Name)".Substring(0, [Math]::Min(46, "$($d.Name)".Length))), $d.PNPDeviceID) 'VERBOSE'
+    foreach ($d in ($pnp | Where-Object { "$($_.PNPDeviceID)" -match '^USB' })) {
+        Write-Log ('  [USB] {0,-46} {1}' -f "$($d.Name)", $d.PNPDeviceID) 'VERBOSE'
     }
     $hidKeyboards = $pnp | Where-Object { "$($_.PNPClass)" -eq 'Keyboard' }
     $hidMice      = $pnp | Where-Object { "$($_.PNPClass)" -eq 'Mouse' }
@@ -2601,7 +2670,7 @@ Invoke-Phase 14 'REMOVABLE MEDIA & DEVICE CONTROL' {
     # XFS peripheral comms path - tells you whether a jackpotting cable attack
     # against the dispenser is physically plausible.
     Write-SubBanner 'ATM Peripheral Interfaces'
-    foreach ($d in ($pnp | Where-Object { "$($_.Name)" -match '(?i)dispenser|card reader|smart card|pin ?pad|encrypt|journal|NCR|USB Serial|COM\d' } | Select-Object -First 40)) {
+    foreach ($d in ($pnp | Where-Object { "$($_.Name)" -match '(?i)dispenser|card reader|smart card|pin ?pad|encrypt|journal|NCR|USB Serial|COM\d' })) {
         Write-Log ('  {0,-46} {1}' -f $d.Name, $d.PNPDeviceID)
     }
     foreach ($p in (Get-Wmi 'Win32_SerialPort')) { Write-Log ('  [serial] {0} {1}' -f $p.DeviceID, $p.Description) 'VERBOSE' }
@@ -2657,7 +2726,7 @@ Invoke-Phase 15 'NETWORK EXPOSURE' {
                 -Ref 'CWE-1327'
         }
     } else {
-        foreach ($line in (netstat -ano 2>&1 | Select-String 'LISTENING' | Select-Object -First 80)) { Write-Log ('  ' + "$line".Trim()) 'VERBOSE' }
+        foreach ($line in (netstat -ano 2>&1 | Select-String 'LISTENING')) { Write-Log ('  ' + "$line".Trim()) 'VERBOSE' }
     }
 
     Write-SubBanner 'RDP Configuration'
@@ -2757,6 +2826,2648 @@ Invoke-Phase 15 'NETWORK EXPOSURE' {
 }
 
 # ============================================================
+#  REPORT THEME
+# ============================================================
+
+# >>> REPORT THEME -----------------------------------------------------------
+# Visual identity of the HTML report. Everything brand-specific lives inside
+# this block, so a branded build only has to replace it.
+$script:ReportTheme = @{
+    Name        = 'Default (slate)'
+    Brand       = ''        # organisation name for the header and footer
+    LogoDataUri = ''        # data:image/png;base64,... ('' = no logo)
+    LogoAlt     = ''
+    DecoSvg     = ''        # optional decorative SVG for the header
+    FontFaces   = ''        # optional @font-face rules for embedded fonts
+    FontBody    = '"Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif'
+    FontHead    = '"Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif'
+    FontMono    = '"Cascadia Mono", "Cascadia Code", Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", monospace'
+    HeadWeight  = '700'
+    Page        = '#0f141b'
+    Surface     = '#151c26'
+    Surface2    = '#1b2431'
+    Border      = '#283445'
+    Text        = '#d5dde8'
+    Muted       = '#8794a7'
+    Heading     = '#f3f6fa'
+    Accent      = '#3b82f6'
+    Accent2     = '#93c5fd'
+    Link        = '#7cb1ff'
+    Track       = '#222c3a'
+    HeroBase    = '#0b1220'
+    HeroBg      = 'radial-gradient(ellipse at 88% -30%,rgba(59,130,246,.38) 0%,rgba(59,130,246,0) 58%),linear-gradient(160deg,#111c30 0%,#0b1220 72%)'
+    HeroText    = '#ffffff'
+    HeroMuted   = '#9fb0c7'
+    HeroRule    = '#3b82f6'
+    BadgeSolid  = $false    # status badges: tinted ($false) or filled ($true)
+    Status      = @{ PASS = '#22c55e'; FAIL = '#f05252'; WARN = '#f59e0b'; MANUAL = '#38bdf8'; NA = '#7b8794'; ERROR = '#a78bfa' }
+    Ink         = @{}       # status badge text colour when BadgeSolid (default white)
+    # Severity badges are always filled: Critical dark red, High red,
+    # Medium dark yellow, Low light yellow, Info blue (same as the console).
+    Sev         = @{ CRITICAL = '#8b0000'; HIGH = '#e02424'; MEDIUM = '#c19c00'; LOW = '#f9f1a5'; INFO = '#2563eb' }
+    SevInk      = @{ CRITICAL = '#ffffff'; HIGH = '#ffffff'; MEDIUM = '#1a1600'; LOW = '#3d3500'; INFO = '#ffffff' }
+    SevEdge     = @{ LOW = '#d9c45a' }
+}
+# <<< REPORT THEME -----------------------------------------------------------
+
+
+# ============================================================
+#  BENCHMARK SCORING & HTML REPORT
+# ============================================================
+
+function ConvertTo-HtmlSafe {
+    param($Text)
+    if ($null -eq $Text) { return '' }
+    return ("$Text").Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;').Replace("'", '&#39;')
+}
+
+function Format-Inv {
+    # Culture-invariant number formatting: on a terminal with a comma decimal
+    # separator, "72,5%" would silently break every CSS width in the report.
+    param($Value, [string]$Format = '0.0')
+    if ($null -eq $Value) { return '-' }
+    return ([double]$Value).ToString($Format, [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function ConvertTo-Rgba {
+    param([string]$Hex, [double]$Alpha)
+    $h = $Hex.TrimStart('#')
+    return ('rgba({0},{1},{2},{3})' -f [Convert]::ToInt32($h.Substring(0, 2), 16), [Convert]::ToInt32($h.Substring(2, 2), 16),
+        [Convert]::ToInt32($h.Substring(4, 2), 16), $Alpha.ToString([Globalization.CultureInfo]::InvariantCulture))
+}
+
+function New-Record {
+    # Ordered PSObject that also works on PowerShell 2.0 (no [ordered], and
+    # [pscustomobject] casts are not real objects there).
+    param([string[]]$Names, [object[]]$Values)
+    $o = New-Object PSObject
+    for ($i = 0; $i -lt $Names.Count; $i++) { Add-Member -InputObject $o -MemberType NoteProperty -Name $Names[$i] -Value $Values[$i] }
+    return $o
+}
+
+function Get-ControlScore {
+    # Score    = (PASS + 0.5 x WARN) / (PASS + FAIL + WARN). MANUAL, NA and
+    #            ERROR are reported but never scored.
+    # Weighted = the same, each control weighted by severity, so one failed
+    #            Critical moves the number more than ten failed Lows.
+    param([object[]]$Set)
+    $w = @{ CRITICAL = 10; HIGH = 5; MEDIUM = 3; LOW = 1 }
+    $p = 0; $f = 0; $wa = 0; $m = 0; $na = 0; $e = 0
+    $num = 0.0; $den = 0.0; $wnum = 0.0; $wden = 0.0
+    foreach ($c in @($Set)) {
+        if ($null -eq $c) { continue }
+        $cw = $w[$c.Severity]
+        if (-not $cw) { $cw = 1 }
+        switch ($c.Status) {
+            'PASS'   { $p++;  $num += 1;   $den += 1; $wnum += $cw;       $wden += $cw }
+            'FAIL'   { $f++;               $den += 1;                     $wden += $cw }
+            'WARN'   { $wa++; $num += 0.5; $den += 1; $wnum += 0.5 * $cw; $wden += $cw }
+            'MANUAL' { $m++ }
+            'NA'     { $na++ }
+            'ERROR'  { $e++ }
+        }
+    }
+    $score = $null; $wscore = $null
+    if ($den -gt 0)  { $score  = 100.0 * $num / $den }
+    if ($wden -gt 0) { $wscore = 100.0 * $wnum / $wden }
+    return New-Record @('Total', 'Pass', 'Fail', 'Warn', 'Manual', 'NA', 'Error', 'Score', 'Weighted') `
+                      @((@($Set).Count), $p, $f, $wa, $m, $na, $e, $score, $wscore)
+}
+
+function Get-ScoreColor {
+    param($Score)
+    $t = $script:ReportTheme
+    if ($null -eq $Score) { return $t.Muted }
+    if ($Score -ge 85) { return $t.Status['PASS'] }
+    if ($Score -ge 60) { return $t.Status['WARN'] }
+    return $t.Status['FAIL']
+}
+
+function Get-RiskLevel {
+    # Driven by what failed, not only by the percentage: one failed Critical
+    # control (no whitelisting, no disk encryption) outweighs a 90% score.
+    param($Score)
+    $n = @{}
+    foreach ($s in @('CRITICAL', 'HIGH', 'MEDIUM')) {
+        $n[$s] = @($script:Controls | Where-Object { $_.Status -eq 'FAIL' -and $_.Severity -eq $s }).Count +
+                 @($script:Findings | Where-Object { $_.Severity -eq $s }).Count
+    }
+    if ($n['CRITICAL'] -gt 0) { return 'CRITICAL' }
+    if ($n['HIGH'] -gt 0 -or ($null -ne $Score -and $Score -lt 50)) { return 'HIGH' }
+    if ($n['MEDIUM'] -gt 0 -or ($null -ne $Score -and $Score -lt 80)) { return 'MEDIUM' }
+    return 'LOW'
+}
+
+function Get-StatusLabel {
+    param([string]$Status)
+    switch ($Status) { 'PASS' { return '&#10004; PASS' } 'FAIL' { return '&#10008; FAIL' } 'WARN' { return '! WARN' } 'NA' { return 'N/A' } default { return $Status } }
+}
+
+function Export-AssessmentHtml {
+    param([string]$Path)
+    $t = $script:ReportTheme
+    $os = Get-OsInfo
+    $all = @($script:Controls)
+    $overall = Get-ControlScore $all
+    $risk = Get-RiskLevel $overall.Score
+    $sevRank = @{ CRITICAL = 0; HIGH = 1; MEDIUM = 2; LOW = 3; INFO = 4 }
+    $kind = if ($WindowsOnly) { 'Windows Security Assessment' } else { 'ATM Security Assessment' }
+    $heading = if ($WindowsOnly) { 'Windows Baseline Compliance Report' } else { 'Baseline Compliance &amp; Security Report' }
+    $basis = if ($WindowsOnly) { 'Windows security baseline' } else { 'Windows security baseline + ATM profile' }
+
+    $css = @'
+%FONTFACES%*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:%FONTBODY%;background:%PAGE%;color:%TEXT%;font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizeLegibility}
+a{color:%LINK%;text-decoration:none}
+.hero{position:relative;overflow:hidden;background-color:%HEROBASE%;background-image:%HEROBG%;color:%HEROTEXT%;padding:32px 44px 30px;border-bottom:%HERORULE%}
+.hero .deco{position:absolute;right:-40px;top:-36px;height:150%;width:auto;pointer-events:none}
+.hero .logo{height:40px;display:block;margin-bottom:22px;position:relative}
+.hero .eyebrow{font-size:11.5px;letter-spacing:.2em;text-transform:uppercase;color:%ACCENT%;font-weight:700;position:relative}
+.hero h1{font-family:%FONTHEAD%;font-weight:%HEADWEIGHT%;font-size:31px;line-height:1.15;letter-spacing:-.015em;color:%HEROTEXT%;margin:6px 0 4px;max-width:900px;position:relative}
+.hero .sub{color:%HEROMUTED%;font-size:15px;position:relative}
+.meta{display:flex;flex-wrap:wrap;gap:6px 26px;margin-top:18px;font-size:12.5px;color:%HEROMUTED%;position:relative;max-width:1100px}
+.meta b{color:%HEROTEXT%;font-weight:600}
+.nav{position:sticky;top:0;z-index:5;background:%SURFACE%;border-bottom:1px solid %BORDER%;padding:9px 44px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.nav span{color:%MUTED%;font-size:12px;margin-right:4px}
+.nav a{font-size:12px;padding:3px 11px;border:1px solid %BORDER%;border-radius:20px;color:%TEXT%;white-space:nowrap}
+.nav a:hover{background:%ACCENT%;border-color:%ACCENT%;color:#fff}
+.wrap{padding:8px 44px 40px}
+h2{font-family:%FONTHEAD%;font-weight:%HEADWEIGHT%;font-size:19px;letter-spacing:-.01em;color:%HEADING%;margin:30px 0 12px}
+h2 small{font-family:%FONTBODY%;font-weight:400;font-size:12.5px;color:%MUTED%;margin-left:8px}
+.cards{display:flex;flex-wrap:wrap;gap:14px}
+.card{flex:1;min-width:165px;background:%SURFACE%;border:1px solid %BORDER%;border-radius:12px;padding:16px 18px}
+.card .lbl{font-size:11px;text-transform:uppercase;letter-spacing:1.2px;color:%MUTED%;margin-bottom:6px}
+.card .val{font-family:%FONTHEAD%;font-size:32px;font-weight:%HEADWEIGHT%;line-height:1.1;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.card .sub{font-size:11.5px;color:%MUTED%;margin-top:6px}
+.bar{background:%TRACK%;border-radius:8px;height:7px;overflow:hidden;margin-top:9px}
+.bar i,.mini i{display:block;height:100%;border-radius:8px;background:linear-gradient(90deg,%ACCENT2%,%ACCENT%)}
+.risk{display:inline-block;margin-top:6px;padding:6px 14px;border-radius:20px;font-weight:700;font-size:13.5px;letter-spacing:.06em}
+.grid2{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start}
+.grid2>div{flex:2 1 380px;min-width:0}
+.grid2>div:first-child{flex:3 1 560px}
+.panel{background:%SURFACE%;border:1px solid %BORDER%;border-radius:12px;overflow:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+table.fixed{table-layout:fixed}
+th{background:%SURFACE2%;color:%MUTED%;font-size:11px;text-transform:uppercase;letter-spacing:1px;text-align:left;padding:10px 12px;border-bottom:2px solid %ACCENT%;white-space:nowrap}
+td{padding:9px 12px;border-bottom:1px solid %BORDER%;vertical-align:top;font-size:13px;word-wrap:break-word;overflow-wrap:anywhere}
+td.nw{white-space:nowrap;overflow-wrap:normal}
+tbody tr:last-child td{border-bottom:0}
+tr.sec td{background:%SURFACE2%;color:%HEADING%;font-weight:700;font-size:13.5px}
+tr.sec td .cnt{font-weight:400;color:%MUTED%;font-size:12px;margin-left:10px}
+td.id{color:%MUTED%;font-weight:600;white-space:nowrap;font-size:12px}
+td.mono,.mono{font-family:%FONTMONO%;font-size:12px;word-break:break-word}
+td.num{text-align:right;white-space:nowrap}
+td.small{font-size:12px;color:%MUTED%}
+.badge{display:inline-block;padding:2px 9px;border-radius:20px;font-size:10.5px;font-weight:700;white-space:nowrap;letter-spacing:.05em}
+.lvl{display:inline-block;padding:1px 7px;border-radius:6px;font-size:10.5px;font-weight:700;border:1px solid %BORDER%;color:%MUTED%}
+.mini{display:inline-block;vertical-align:middle;width:110px;height:7px;background:%TRACK%;border-radius:6px;overflow:hidden;margin-right:8px}
+details summary{cursor:pointer;color:%LINK%;font-size:11.5px;margin-top:4px}
+details p{font-size:12px;color:%MUTED%;margin-top:4px}
+.toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}
+.toolbar select,.toolbar input{background:%SURFACE%;color:%TEXT%;border:1px solid %BORDER%;border-radius:8px;padding:6px 10px;font-size:13px;font-family:inherit}
+.toolbar input{min-width:260px}
+.toolbar .count{color:%MUTED%;font-size:12px}
+.note{font-size:12px;color:%MUTED%;margin-top:8px}
+.empty{padding:16px;color:%MUTED%;font-size:13px}
+.footer{text-align:center;padding:20px 44px;color:%MUTED%;font-size:12px;border-top:1px solid %BORDER%}
+.footer b{color:%ACCENT%}
+h2,tr.sec,details.inv{scroll-margin-top:120px}
+.invgrp h3{font-family:%FONTHEAD%;font-weight:%HEADWEIGHT%;font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:%MUTED%;margin:24px 0 8px}
+details.inv{background:%SURFACE%;border:1px solid %BORDER%;border-radius:12px;margin-bottom:8px;overflow:hidden}
+details.inv>summary{list-style:none;display:flex;align-items:center;gap:10px;padding:11px 16px;margin:0;color:%HEADING%;font-size:13.5px;font-weight:600}
+details.inv>summary::-webkit-details-marker{display:none}
+details.inv>summary:before{content:"";flex:none;width:6px;height:6px;border-right:2px solid %MUTED%;border-bottom:2px solid %MUTED%;transform:rotate(-45deg);margin:0 4px 0 2px;transition:transform .15s}
+details.inv[open]>summary:before{transform:rotate(45deg)}
+details.inv[open]>summary{border-bottom:1px solid %BORDER%}
+details.inv>summary .rc{margin-left:auto;font-weight:400;font-size:12px;color:%MUTED%;font-variant-numeric:tabular-nums}
+details.inv .scroll{max-height:600px;overflow:auto}
+details.inv th{position:sticky;top:0;z-index:1}
+details.inv td{white-space:nowrap;overflow-wrap:normal;font-size:12.5px;padding:7px 12px}
+details.inv td.m{font-family:%FONTMONO%;font-size:11.5px}
+details.inv td .w{white-space:normal;overflow-wrap:anywhere;min-width:240px;max-width:560px}
+details.inv p.inote{font-size:12px;color:%MUTED%;margin:0;padding:8px 16px}
+details.inv p.ierr{color:%FAIL%}
+.toolbar button{background:%SURFACE%;color:%TEXT%;border:1px solid %BORDER%;border-radius:8px;padding:6px 12px;font-size:12.5px;font-family:inherit;cursor:pointer}
+.toolbar button:hover{border-color:%ACCENT%;color:%HEADING%}
+@media print{.nav,.toolbar{display:none}.hero,.badge,.bar i,.mini i{-webkit-print-color-adjust:exact;print-color-adjust:exact}tr{page-break-inside:avoid}body{font-size:11px}}
+'@
+    $tokens = @{
+        '%PAGE%' = $t.Page; '%SURFACE%' = $t.Surface; '%SURFACE2%' = $t.Surface2; '%BORDER%' = $t.Border
+        '%TEXT%' = $t.Text; '%MUTED%' = $t.Muted; '%HEADING%' = $t.Heading; '%ACCENT%' = $t.Accent
+        '%ACCENT2%' = $t.Accent2; '%LINK%' = $t.Link; '%TRACK%' = $t.Track; '%HEROBASE%' = $t.HeroBase
+        '%HEROBG%' = $t.HeroBg; '%HEROTEXT%' = $t.HeroText; '%HEROMUTED%' = $t.HeroMuted
+        '%HERORULE%' = $(if ($t.HeroRule) { "3px solid $($t.HeroRule)" } else { '0' })
+        '%FONTBODY%' = $t.FontBody; '%FONTHEAD%' = $t.FontHead; '%FONTMONO%' = $t.FontMono
+        '%HEADWEIGHT%' = $t.HeadWeight; '%FONTFACES%' = $t.FontFaces; '%FAIL%' = $t.Status['FAIL']
+    }
+    foreach ($k in $tokens.Keys) { $css = $css.Replace($k, "$($tokens[$k])") }
+
+    # Badge classes: s-<STATUS> (tinted or filled, per theme) and v-<SEVERITY>
+    # (always filled, so the severity scale reads the same in every theme).
+    $badge = New-Object System.Text.StringBuilder
+    foreach ($k in @($t.Status.Keys)) {
+        $c = $t.Status[$k]
+        if ($t.BadgeSolid) {
+            $ink = '#FFFFFF'
+            if ($t.Ink -and $t.Ink.ContainsKey($k)) { $ink = $t.Ink[$k] }
+            $null = $badge.Append(('.s-{0}{{background:{1};color:{2};border:1px solid {1}}}' -f $k, $c, $ink))
+        } else {
+            $null = $badge.Append(('.s-{0}{{background:{1};color:{2};border:1px solid {3}}}' -f $k, (ConvertTo-Rgba $c 0.15), $c, (ConvertTo-Rgba $c 0.45)))
+        }
+    }
+    foreach ($k in @($t.Sev.Keys)) {
+        $c = $t.Sev[$k]
+        $ink = '#FFFFFF'
+        if ($t.SevInk -and $t.SevInk.ContainsKey($k)) { $ink = $t.SevInk[$k] }
+        $edge = $c
+        if ($t.SevEdge -and $t.SevEdge.ContainsKey($k)) { $edge = $t.SevEdge[$k] }
+        $null = $badge.Append(('.v-{0}{{background:{1};color:{2};border:1px solid {3}}}' -f $k, $c, $ink, $edge))
+    }
+
+    $sb = New-Object System.Text.StringBuilder
+    $H = { param([string]$s) $null = $sb.Append($s) }
+
+    & $H '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>'
+    & $H ('<title>{0}</title>' -f (ConvertTo-HtmlSafe ('{0} - {1} - {2}' -f $script:ToolName, $env:COMPUTERNAME, $kind)))
+    & $H ('<style>' + $css + $badge.ToString() + '</style></head><body>')
+
+    # ---- Header ------------------------------------------------------------
+    & $H '<header class="hero">'
+    if ($t.DecoSvg) { & $H $t.DecoSvg }
+    if ($t.LogoDataUri) { & $H ('<img class="logo" src="{0}" alt="{1}"/>' -f $t.LogoDataUri, (ConvertTo-HtmlSafe $t.LogoAlt)) }
+    & $H ('<div class="eyebrow">{0}</div>' -f (ConvertTo-HtmlSafe $(if ($t.Brand) { "$($t.Brand)  /  $kind" } else { $kind })))
+    & $H ('<h1>' + $heading + '</h1>')
+    & $H ('<div class="sub">{0} &middot; {1}</div>' -f (ConvertTo-HtmlSafe $env:COMPUTERNAME), (ConvertTo-HtmlSafe "$($os.Caption)"))
+    $meta = @(
+        @('Mode', $(if ($WindowsOnly) { 'Windows only (ATM checks off)' } else { 'ATM assessment' })),
+        @('OS build', "$($os.Version)"),
+        @('Assessed as', ('{0}\{1}{2}' -f $env:USERDOMAIN, $env:USERNAME, $(if ($script:IsAdmin) { ' (administrator)' } else { ' (non-admin)' }))),
+        @('Engine', ('{0} PowerShell {1}' -f $(if ([IntPtr]::Size -eq 8) { '64-bit' } else { '32-bit' }), $PSVersionTable.PSVersion)),
+        @('Phases', ($Phases -join ',')),
+        @('Redaction', $(if ($NoRedact) { 'OFF' } else { 'ON' })),
+        @('Run', $Timestamp),
+        @('Tool', "$script:ToolName v$script:ToolVersion")
+    )
+    & $H '<div class="meta">'
+    foreach ($m in $meta) { & $H ('<div><b>{0}:</b> {1}</div>' -f (ConvertTo-HtmlSafe $m[0]), (ConvertTo-HtmlSafe $m[1])) }
+    & $H '</div></header>'
+
+    # ---- Navigation --------------------------------------------------------
+    $groups = @($all | Group-Object SectionNo | Sort-Object { [int]$_.Name })
+    & $H ('<nav class="nav"><span>Jump to:</span><a href="#summary">Summary</a><a href="#scorecard">Scorecard</a><a href="#priority">Priority fixes</a><a href="#findings">Findings</a><a href="#controls">Controls</a>' + $(if ($script:Inventory.Count) { '<a href="#enumeration">Host enumeration</a>' } else { '' }))
+    foreach ($g in $groups) { & $H ('<a href="#sec{0}">{1}</a>' -f $g.Name, (ConvertTo-HtmlSafe $g.Group[0].Section)) }
+    & $H '</nav><main class="wrap">'
+
+    # ---- Summary cards -----------------------------------------------------
+    $fc = @{}
+    foreach ($s in @('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO')) { $fc[$s] = @($script:Findings | Where-Object { $_.Severity -eq $s }).Count }
+    $failCrit = @($all | Where-Object { $_.Status -eq 'FAIL' -and $_.Severity -eq 'CRITICAL' }).Count
+    $failHigh = @($all | Where-Object { $_.Status -eq 'FAIL' -and $_.Severity -eq 'HIGH' }).Count
+    $scoreCol = Get-ScoreColor $overall.Score
+    $wCol = Get-ScoreColor $overall.Weighted
+    & $H '<h2 id="summary">Executive summary</h2><div class="cards">'
+    & $H ('<div class="card"><div class="lbl">Compliance score</div><div class="val" style="color:{0}">{1}%</div><div class="bar"><i style="width:{1}%"></i></div><div class="sub">{2} pass of {3} scored controls (WARN counts half)</div></div>' -f $scoreCol, (Format-Inv $overall.Score), $overall.Pass, ($overall.Pass + $overall.Fail + $overall.Warn))
+    & $H ('<div class="card"><div class="lbl">Weighted score</div><div class="val" style="color:{0}">{1}%</div><div class="bar"><i style="width:{1}%"></i></div><div class="sub">Critical x10 &middot; High x5 &middot; Medium x3 &middot; Low x1</div></div>' -f $wCol, (Format-Inv $overall.Weighted))
+    & $H ('<div class="card"><div class="lbl">Controls assessed</div><div class="val">{0}</div><div class="sub"><span class="badge s-PASS">{1} PASS</span> <span class="badge s-FAIL">{2} FAIL</span> <span class="badge s-WARN">{3} WARN</span><br/>{4} manual &middot; {5} n/a &middot; {6} error</div></div>' -f $overall.Total, $overall.Pass, $overall.Fail, $overall.Warn, $overall.Manual, $overall.NA, $overall.Error)
+    & $H ('<div class="card"><div class="lbl">Failed controls</div><div class="val" style="color:{0}">{1}</div><div class="sub">{2} critical &middot; {3} high severity</div></div>' -f $t.Status['FAIL'], $overall.Fail, $failCrit, $failHigh)
+    & $H ('<div class="card"><div class="lbl">Assessment findings</div><div class="val">{0}</div><div class="sub">{1} critical &middot; {2} high &middot; {3} medium &middot; {4} low</div></div>' -f $script:Findings.Count, $fc['CRITICAL'], $fc['HIGH'], $fc['MEDIUM'], $fc['LOW'])
+    & $H ('<div class="card"><div class="lbl">Risk level</div><span class="risk v-{0}">{0} RISK</span><div class="sub">from failed controls and findings</div></div>' -f $risk)
+    & $H '</div>'
+    if ($all.Count -eq 0) { & $H '<p class="note">Phase 16 (baseline benchmark) was not run, so no controls are scored. Re-run with -Phases including 16.</p>' }
+
+    # ---- Scorecards --------------------------------------------------------
+    $mini = {
+        param($sc)
+        if ($null -eq $sc.Score) { return '<span class="small">not scored</span>' }
+        return ('<span class="mini"><i style="width:{0}%"></i></span><b style="color:{1}">{0}%</b>' -f (Format-Inv $sc.Score), (Get-ScoreColor $sc.Score))
+    }
+    & $H '<h2 id="scorecard">Scorecard</h2><div class="grid2"><div><div class="panel"><table><thead><tr><th>Section</th><th>Pass</th><th>Fail</th><th>Warn</th><th>Manual</th><th>N/A</th><th>Error</th><th>Score</th></tr></thead><tbody>'
+    foreach ($g in $groups) {
+        $s = Get-ControlScore $g.Group
+        & $H ('<tr><td class="nw"><a href="#sec{0}">{1}</a></td><td class="num">{2}</td><td class="num">{3}</td><td class="num">{4}</td><td class="num">{5}</td><td class="num">{6}</td><td class="num">{7}</td><td style="white-space:nowrap">{8}</td></tr>' -f
+            $g.Name, (ConvertTo-HtmlSafe $g.Group[0].Section), $s.Pass, $s.Fail, $s.Warn, $s.Manual, $s.NA, $s.Error, (& $mini $s))
+    }
+    & $H ('<tr><td><b>Overall</b></td><td class="num"><b>{0}</b></td><td class="num"><b>{1}</b></td><td class="num"><b>{2}</b></td><td class="num"><b>{3}</b></td><td class="num"><b>{4}</b></td><td class="num"><b>{5}</b></td><td style="white-space:nowrap">{6}</td></tr>' -f
+        $overall.Pass, $overall.Fail, $overall.Warn, $overall.Manual, $overall.NA, $overall.Error, (& $mini $overall))
+    & $H '</tbody></table></div></div><div><div class="panel"><table><thead><tr><th>Profile</th><th>Controls</th><th>Pass</th><th>Fail</th><th>Score</th><th>Weighted</th></tr></thead><tbody>'
+    $profiles = @(
+        @('L1', 'Baseline'),
+        @('L2', 'Defence in depth'),
+        @('ATM', 'ATM profile')
+    )
+    foreach ($p in $profiles) {
+        if ($WindowsOnly -and $p[0] -eq 'ATM') { continue }
+        $s = Get-ControlScore @($all | Where-Object { $_.Level -eq $p[0] })
+        & $H ('<tr><td class="nw"><span class="lvl">{0}</span> <span class="small">{1}</span></td><td class="num">{2}</td><td class="num">{3}</td><td class="num">{4}</td><td class="num">{5}</td><td class="num"><b style="color:{6}">{7}%</b></td></tr>' -f
+            $p[0], (ConvertTo-HtmlSafe $p[1]), $s.Total, $s.Pass, $s.Fail,
+            $(if ($null -eq $s.Score) { '<span class="small">-</span>' } else { '<b style="color:' + (Get-ScoreColor $s.Score) + '">' + (Format-Inv $s.Score) + '%</b>' }),
+            (Get-ScoreColor $s.Weighted), (Format-Inv $s.Weighted))
+    }
+    $modeNote = if ($WindowsOnly) { ' Windows-only mode: ATM phases and ATM-profile controls are switched off.' } else { ' ATM-profile items come from PCI ATM Security Guidelines and vendor hardening practice.' }
+    & $H ('</tbody></table></div><p class="note">Control IDs are this tool''s own numbering; each control names the Windows policy area it checks in its reference. Expected values follow widely used Windows hardening baselines. This is a self-assessment, not a certification.' + $modeNote + '</p></div></div>')
+
+    # ---- Priority remediation ---------------------------------------------
+    $prio = @($all | Where-Object { ($_.Status -eq 'FAIL' -or $_.Status -eq 'WARN') -and ($_.Severity -eq 'CRITICAL' -or $_.Severity -eq 'HIGH') } |
+        Sort-Object @{ Expression = { $sevRank[$_.Severity] } }, @{ Expression = { $_.SectionNo } }, @{ Expression = { [double](($_.Id -split '\.')[1]) } })
+    & $H ('<h2 id="priority">Priority remediation<small>failed Critical and High controls ({0})</small></h2><div class="panel">' -f $prio.Count)
+    if ($prio.Count) {
+        & $H '<table class="fixed"><thead><tr><th style="width:64px">ID</th><th style="width:25%">Control</th><th style="width:108px">Severity</th><th style="width:28%">Actual</th><th>Remediation</th></tr></thead><tbody>'
+        foreach ($c in $prio) {
+            $act = "$($c.Actual)"
+            & $H ('<tr><td class="id">{0}</td><td>{1}</td><td><span class="badge v-{2}">{2}</span></td><td class="mono">{3}</td><td class="small">{4}</td></tr>' -f
+                (ConvertTo-HtmlSafe $c.Id), (ConvertTo-HtmlSafe $c.Title), $c.Severity, (ConvertTo-HtmlSafe $act), (ConvertTo-HtmlSafe $c.Remediation))
+        }
+        & $H '</tbody></table>'
+    } else {
+        & $H '<p class="empty">No Critical or High severity control failed.</p>'
+    }
+    & $H '</div>'
+
+    # ---- Findings ----------------------------------------------------------
+    & $H ('<h2 id="findings">Assessment findings<small>attack-path results from the assessment phases ({0})</small></h2><div class="panel">' -f $script:Findings.Count)
+    if ($script:Findings.Count) {
+        & $H '<table class="fixed"><thead><tr><th style="width:108px">Severity</th><th style="width:64px">Phase</th><th style="width:24%">Finding</th><th style="width:22%">Evidence</th><th>Impact</th><th>Remediation</th></tr></thead><tbody>'
+        foreach ($f in ($script:Findings | Sort-Object @{ Expression = { $sevRank[$_.Severity] } }, Phase)) {
+            $ref = if ($f.Ref) { '<div class="small">' + (ConvertTo-HtmlSafe $f.Ref) + '</div>' } else { '' }
+            $det = if ($f.Detail) { '<div class="small">' + (ConvertTo-HtmlSafe $f.Detail) + '</div>' } else { '' }
+            & $H ('<tr><td><span class="badge v-{0}">{0}</span></td><td class="num">{1}</td><td><b>{2}</b>{3}{4}</td><td class="mono">{5}</td><td class="small">{6}</td><td class="small">{7}</td></tr>' -f
+                $f.Severity, $f.Phase, (ConvertTo-HtmlSafe $f.Title), $det, $ref, (ConvertTo-HtmlSafe $f.Evidence), (ConvertTo-HtmlSafe $f.Impact), (ConvertTo-HtmlSafe $f.Remediation))
+        }
+        & $H '</tbody></table>'
+    } else {
+        $ran = @($Phases | Where-Object { $_ -ne 16 -and $_ -ne 17 })
+        if ($ran.Count -eq 0) { & $H '<p class="empty">Only the baseline benchmark (phase 16) and host enumeration (phase 17) ran, so there are no attack-path findings. Add phases with -Phases to include them.</p>' }
+        else { & $H ('<p class="empty">No findings recorded in phases {0}.</p>' -f (ConvertTo-HtmlSafe ($ran -join ','))) }
+    }
+    & $H '</div>'
+
+    # ---- Controls ----------------------------------------------------------
+    & $H ('<h2 id="controls">Baseline controls<small>{0} controls across {1} sections</small></h2>' -f $all.Count, $groups.Count)
+    & $H '<div class="toolbar"><select id="fs" onchange="flt()"><option value="">All statuses</option><option>FAIL</option><option>WARN</option><option>PASS</option><option>MANUAL</option><option value="NA">N/A</option><option>ERROR</option></select>'
+    & $H '<select id="fl" onchange="flt()"><option value="">All profiles</option><option>L1</option><option>L2</option><option>ATM</option></select>'
+    & $H '<select id="fv" onchange="flt()"><option value="">All severities</option><option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option></select>'
+    & $H '<input id="fq" type="search" placeholder="Search controls, values, remediation..." oninput="flt()" onkeyup="flt()"/><span class="count" id="fc"></span></div>'
+    & $H '<div class="panel"><table class="fixed"><thead><tr><th style="width:64px">ID</th><th>Control</th><th style="width:76px">Profile</th><th style="width:108px">Severity</th><th style="width:15%">Expected</th><th style="width:21%">Actual</th><th style="width:96px">Status</th></tr></thead><tbody>'
+    foreach ($g in $groups) {
+        $s = Get-ControlScore $g.Group
+        & $H ('<tr class="sec" id="sec{0}" data-sec="{0}"><td colspan="7">{1}<span class="cnt">{2} pass &middot; {3} fail &middot; {4} warn &middot; {5} other &middot; score {6}%</span></td></tr>' -f
+            $g.Name, (ConvertTo-HtmlSafe $g.Group[0].Section), $s.Pass, $s.Fail, $s.Warn, ($s.Manual + $s.NA + $s.Error), (Format-Inv $s.Score))
+        foreach ($c in ($g.Group | Sort-Object @{ Expression = { [double](($_.Id -split '\.')[1]) } })) {
+            $open = if ($c.Status -eq 'FAIL' -or $c.Status -eq 'WARN') { ' open' } else { '' }
+            $more = '<details' + $open + '><summary>Remediation &amp; reference</summary><p>' + (ConvertTo-HtmlSafe $c.Remediation) + '</p>'
+            if ($c.Rationale) { $more += '<p><b>Why it matters:</b> ' + (ConvertTo-HtmlSafe $c.Rationale) + '</p>' }
+            $more += '<p><b>Reference:</b> ' + (ConvertTo-HtmlSafe $c.Ref) + '</p></details>'
+            & $H ('<tr class="ctl" data-sec="{0}" data-s="{1}" data-l="{2}" data-v="{3}"><td class="id">{4}</td><td>{5}{6}</td><td><span class="lvl">{2}</span></td><td><span class="badge v-{3}">{3}</span></td><td class="mono">{7}</td><td class="mono">{8}</td><td><span class="badge s-{1}">{9}</span></td></tr>' -f
+                $g.Name, $c.Status, $c.Level, $c.Severity, (ConvertTo-HtmlSafe $c.Id), (ConvertTo-HtmlSafe $c.Title), $more,
+                (ConvertTo-HtmlSafe $c.Expected), (ConvertTo-HtmlSafe $c.Actual), (Get-StatusLabel $c.Status))
+        }
+    }
+    if ($all.Count -eq 0) { & $H '<tr><td colspan="7" class="empty">No baseline controls were evaluated.</td></tr>' }
+    & $H '</tbody></table></div>'
+
+    # ---- Host enumeration --------------------------------------------------
+    # Every table phase 17 collected, complete. Long values wrap inside a
+    # bounded cell so one command line cannot stretch the whole table.
+    if ($script:Inventory.Count) {
+        $invRows = 0
+        foreach ($tb in $script:Inventory) { $invRows += @($tb.Rows).Count }
+        & $H ('<h2 id="enumeration">Host enumeration<small>{0} tables &middot; {1} rows &middot; complete inventory, nothing sampled</small></h2>' -f $script:Inventory.Count, $invRows)
+        & $H '<div class="toolbar"><input id="eq" type="search" placeholder="Filter every enumeration table..." oninput="eflt()" onkeyup="eflt()"/><button type="button" onclick="etog(1)">Expand all</button><button type="button" onclick="etog(0)">Collapse all</button><span class="count" id="ec"></span></div>'
+        $monoCol = '(?i)path|command|binary|location|action|directory|target|device id|instance|thumbprint|\bsid\b|address|pipe|hotfix'
+        $grp = ''
+        $n = 0
+        foreach ($tb in $script:Inventory) {
+            $n++
+            if ($tb.Group -ne $grp) {
+                if ($grp) { & $H '</section>' }
+                $grp = $tb.Group
+                & $H ('<section class="invgrp"><h3>{0}</h3>' -f (ConvertTo-HtmlSafe $grp))
+            }
+            $rows = @($tb.Rows)
+            $cols = @($tb.Columns)
+            & $H ('<details class="inv" id="inv{0}"{1}><summary><span>{2}</span><span class="rc">{3} {4}</span></summary>' -f
+                $n, $(if ($n -eq 1) { ' open' } else { '' }), (ConvertTo-HtmlSafe $tb.Title), $rows.Count, $(if ($rows.Count -eq 1) { 'row' } else { 'rows' }))
+            if ($tb.Note) { & $H ('<p class="inote">{0}</p>' -f (ConvertTo-HtmlSafe $tb.Note)) }
+            if ($tb.Error) { & $H ('<p class="inote ierr">Collector error: {0}</p>' -f (ConvertTo-HtmlSafe $tb.Error)) }
+            if ($rows.Count) {
+                $mono = @()
+                foreach ($c in $cols) { $mono += ($c -match $monoCol) }
+                $null = $sb.Append('<div class="scroll"><table><thead><tr>')
+                foreach ($c in $cols) { $null = $sb.Append('<th>' + (ConvertTo-HtmlSafe $c) + '</th>') }
+                $null = $sb.Append('</tr></thead><tbody>')
+                foreach ($r in $rows) {
+                    $null = $sb.Append('<tr>')
+                    for ($i = 0; $i -lt $cols.Count; $i++) {
+                        $v = "$($r[$i])"
+                        $cls = if ($mono[$i]) { ' class="m"' } else { '' }
+                        if ($v.Length -gt 64) { $null = $sb.Append('<td' + $cls + '><div class="w">' + (ConvertTo-HtmlSafe $v) + '</div></td>') }
+                        else { $null = $sb.Append('<td' + $cls + '>' + (ConvertTo-HtmlSafe $v) + '</td>') }
+                    }
+                    $null = $sb.Append('</tr>')
+                }
+                $null = $sb.Append('</tbody></table></div>')
+            } else {
+                & $H '<p class="empty">Nothing found.</p>'
+            }
+            & $H '</details>'
+        }
+        if ($grp) { & $H '</section>' }
+    }
+    & $H '</main>'
+
+    # ---- Footer & script ---------------------------------------------------
+    $brand = if ($t.Brand) { ' &middot; ' + (ConvertTo-HtmlSafe $t.Brand) } else { '' }
+    & $H ('<footer class="footer">Generated by <b>{0}</b> v{1}{2} &middot; {5} &middot; {3} &middot; {4}<br/>This report may contain sensitive configuration detail. Handle as confidential.</footer>' -f
+        (ConvertTo-HtmlSafe $script:ToolName), $script:ToolVersion, $brand, (ConvertTo-HtmlSafe $env:COMPUTERNAME), (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $basis)
+    & $H @'
+<script>
+function flt(){
+ var s=document.getElementById('fs').value,l=document.getElementById('fl').value,v=document.getElementById('fv').value,q=document.getElementById('fq').value.toLowerCase();
+ var rows=document.querySelectorAll('tr.ctl'),n=0,seen={};
+ for(var i=0;i<rows.length;i++){var r=rows[i];
+  var ok=(!s||r.getAttribute('data-s')==s)&&(!l||r.getAttribute('data-l')==l)&&(!v||r.getAttribute('data-v')==v)&&(!q||(r.textContent||r.innerText).toLowerCase().indexOf(q)>-1);
+  r.style.display=ok?'':'none';if(ok){n++;seen[r.getAttribute('data-sec')]=1;}}
+ var secs=document.querySelectorAll('tr.sec');
+ for(var j=0;j<secs.length;j++){secs[j].style.display=seen[secs[j].getAttribute('data-sec')]?'':'none';}
+ document.getElementById('fc').innerHTML=n+' of '+rows.length+' controls shown';
+}
+flt();
+function eflt(){
+ var e=document.getElementById('eq');if(!e)return;
+ var q=e.value.toLowerCase(),ds=document.querySelectorAll('details.inv'),tot=0,vis=0;
+ for(var i=0;i<ds.length;i++){var d=ds[i],rows=d.querySelectorAll('tbody tr'),n=0;
+  for(var j=0;j<rows.length;j++){var r=rows[j],ok=!q||(r.textContent||r.innerText).toLowerCase().indexOf(q)>-1;r.style.display=ok?'':'none';if(ok)n++;}
+  tot+=rows.length;vis+=n;
+  var rc=d.querySelector('.rc');if(rc)rc.innerHTML=(q?n+' of ':'')+rows.length+(rows.length==1?' row':' rows');
+  d.style.display=(q&&n==0)?'none':'';
+  if(q&&n>0)d.open=true;}
+ var gs=document.querySelectorAll('section.invgrp');
+ for(var k=0;k<gs.length;k++){var dd=gs[k].querySelectorAll('details.inv'),any=false;for(var m=0;m<dd.length;m++){if(dd[m].style.display!='none'){any=true;break;}}gs[k].style.display=any?'':'none';}
+ document.getElementById('ec').innerHTML=q?(vis+' of '+tot+' rows match'):(tot+' rows in '+ds.length+' tables');
+}
+function etog(o){var ds=document.querySelectorAll('details.inv');for(var i=0;i<ds.length;i++)ds[i].open=!!o;}
+eflt();
+</script></body></html>
+'@
+
+    [IO.File]::WriteAllText($Path, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Write-BenchmarkScorecard {
+    # Benchmark-style console/log summary.
+    if ($script:Controls.Count -eq 0) { return }
+    Write-SubBanner 'Security Baseline Scorecard'
+    Write-Log ('  {0,-40} {1,5} {2,5} {3,5} {4,5} {5,5} {6,5} {7,8}' -f 'Section', 'Pass', 'Fail', 'Warn', 'Man', 'N/A', 'Err', 'Score')
+    foreach ($g in ($script:Controls | Group-Object SectionNo | Sort-Object { [int]$_.Name })) {
+        $s = Get-ControlScore $g.Group
+        $lvl = if ($null -eq $s.Score) { 'INFO' } elseif ($s.Score -ge 85) { 'SUCCESS' } elseif ($s.Score -ge 60) { 'WARNING' } else { 'HIGH' }
+        Write-Log ('  {0,-40} {1,5} {2,5} {3,5} {4,5} {5,5} {6,5} {7,7}%' -f $g.Group[0].Section, $s.Pass, $s.Fail, $s.Warn, $s.Manual, $s.NA, $s.Error, (Format-Inv $s.Score)) $lvl
+    }
+    $o = Get-ControlScore @($script:Controls)
+    Write-Log ('  ' + ('-' * 86))
+    Write-Log ('  {0,-40} {1,5} {2,5} {3,5} {4,5} {5,5} {6,5} {7,7}%' -f 'OVERALL', $o.Pass, $o.Fail, $o.Warn, $o.Manual, $o.NA, $o.Error, (Format-Inv $o.Score)) 'SECTION'
+    $prof = @()
+    foreach ($l in @('L1', 'L2', 'ATM')) {
+        if ($WindowsOnly -and $l -eq 'ATM') { continue } $prof += ('{0} {1}%' -f $l, (Format-Inv (Get-ControlScore @($script:Controls | Where-Object { $_.Level -eq $l })).Score)) }
+    Write-Log ('  Weighted score: {0}%   |   Profiles: {1}   |   Risk: {2}' -f (Format-Inv $o.Weighted), ($prof -join '  '), (Get-RiskLevel $o.Score)) 'SECTION'
+    $crit = @($script:Controls | Where-Object { $_.Status -eq 'FAIL' -and ($_.Severity -eq 'CRITICAL' -or $_.Severity -eq 'HIGH') })
+    if ($crit.Count) {
+        Write-Log ('  Failed Critical/High controls ({0}):' -f $crit.Count) 'WARNING'
+        foreach ($c in ($crit | Sort-Object @{ Expression = { if ($_.Severity -eq 'CRITICAL') { 0 } else { 1 } } }, SectionNo, @{ Expression = { [double](($_.Id -split '\.')[1]) } })) {
+            Write-Log ('    [{0,-8}] {1,-6} {2}' -f $c.Severity, $c.Id, $c.Title) $(if ($c.Severity -eq 'CRITICAL') { 'CRITICAL' } else { 'HIGH' })
+        }
+    }
+}
+
+
+# ============================================================
+#  BASELINE CONTROL MODEL  (PASS / FAIL configuration baseline)
+# ============================================================
+#
+# Findings (Add-Finding) are the attack narrative: what an attacker can do.
+# Controls (Add-Control) are the audit view: one configuration item, an
+# expected value, the value actually observed, and a PASS/FAIL verdict -
+# the shape of a configuration-benchmark report, so the output drops
+# straight into a hardening gap analysis.
+#
+# Status values
+#   PASS    configured as expected
+#   FAIL    not configured as expected
+#   WARN    partially compliant, or compliant only by an unverified default
+#   MANUAL  cannot be determined from the OS (firmware, physical) - verify on site
+#   NA      not applicable on this host (e.g. Defender controls with third-party AV)
+#   ERROR   the check itself could not run (usually: not elevated)
+#
+# Levels
+#   L1   Level 1 - baseline every host should meet
+#   L2   Level 2 - defence in depth, may affect compatibility
+#   ATM  ATM profile - PCI ATM Security Guidelines / vendor hardening items
+#        that a generic Windows baseline does not cover
+
+$script:Controls = New-Object System.Collections.ArrayList
+
+$script:SectionNames = @{
+    '1'  = 'Account Policies'
+    '2'  = 'User Rights Assignment'
+    '3'  = 'Security Options'
+    '4'  = 'System Services'
+    '5'  = 'Windows Defender Firewall'
+    '6'  = 'Advanced Audit Policy'
+    '7'  = 'Network Hardening'
+    '8'  = 'System & Logon Hardening'
+    '9'  = 'Windows Components'
+    '10' = 'Endpoint Hardening'
+    '11' = 'ATM Platform Hardening'
+    '12' = 'ATM Physical & Manual Verification'
+}
+
+$script:SectionRefs = @{
+    '1'  = 'Security Settings > Account Policies (Password / Account Lockout Policy)'
+    '2'  = 'Security Settings > Local Policies > User Rights Assignment'
+    '3'  = 'Security Settings > Local Policies > Security Options'
+    '4'  = 'System Services - attack-surface reduction'
+    '5'  = 'Windows Defender Firewall with Advanced Security - profile settings'
+    '6'  = 'Security Settings > Advanced Audit Policy Configuration'
+    '7'  = 'Administrative Templates > Network / MSS (Legacy)'
+    '8'  = 'Administrative Templates > System'
+    '9'  = 'Administrative Templates > Windows Components'
+    '10' = 'Endpoint hardening (Microsoft security baseline, vendor lifecycle, local privilege-escalation primitives)'
+    '11' = 'PCI ATM Security Guidelines / ATM vendor hardening'
+    '12' = 'PCI ATM Security Guidelines (physical & firmware)'
+}
+
+function Add-Control {
+    param(
+        [string]$Id,
+        [string]$Title,
+        [ValidateSet('PASS', 'FAIL', 'WARN', 'MANUAL', 'NA', 'ERROR')][string]$Status,
+        [string]$Expected,
+        [string]$Actual,
+        [ValidateSet('CRITICAL', 'HIGH', 'MEDIUM', 'LOW')][string]$Severity = 'MEDIUM',
+        [ValidateSet('L1', 'L2', 'ATM')][string]$Level = 'L1',
+        [string]$Remediation,
+        [string]$Ref,
+        [string]$Rationale
+    )
+    # Windows-only mode never records an ATM-profile control, whichever code
+    # path tried to add it.
+    if ($WindowsOnly -and $Level -eq 'ATM') { return }
+    $secNo = ($Id -split '\.')[0]
+    $sec = $script:SectionNames[$secNo]
+    if (-not $sec) { $sec = 'Other' }
+    if (-not $Ref) { $Ref = $script:SectionRefs[$secNo] }
+    $null = $script:Controls.Add((New-Record @('Id', 'SectionNo', 'Section', 'Title', 'Level', 'Severity', 'Status',
+                                               'Expected', 'Actual', 'Remediation', 'Ref', 'Rationale') `
+        @($Id, [int]$secNo, ('{0}. {1}' -f $secNo, $sec), $Title, $Level, $Severity, $Status,
+          $Expected, $Actual, $Remediation, $Ref, $Rationale)))
+    $lvl = switch ($Status) {
+        'PASS'  { 'SUCCESS' }
+        'FAIL'  { $Severity }
+        'WARN'  { 'WARNING' }
+        'ERROR' { 'ERROR' }
+        default { 'VERBOSE' }
+    }
+    Write-Log ('[{0,-6}] {1,-7} {2}  =>  {3}' -f $Status, $Id, $Title, $Actual) $lvl
+}
+
+# ------------------------------------------------------------
+#  Evaluation helpers
+# ------------------------------------------------------------
+
+function Get-RegFirst {
+    # First non-null value across several keys. Used for "policy overrides
+    # local" pairs: the Group Policy key wins when present, otherwise the
+    # effective local setting is read.
+    param([string[]]$Paths, [string]$Name)
+    foreach ($p in $Paths) {
+        $v = Get-RegValue $p $Name
+        if ($null -ne $v) { return , $v }
+    }
+    return $null
+}
+
+function Test-CtlValue {
+    param($Value, [string]$Op, $Exp)
+    switch ($Op) {
+        'absent'   { return ($null -eq $Value) }
+        'empty'    { return ($null -eq $Value -or (@($Value | Where-Object { "$_".Trim() }).Count -eq 0)) }
+        'nonempty' { return ($null -ne $Value -and (@($Value | Where-Object { "$_".Trim() }).Count -gt 0)) }
+    }
+    if ($null -eq $Value) { return $false }
+    $n = 0L
+    $isNum = [long]::TryParse(("$Value").Trim(), [ref]$n)
+    switch ($Op) {
+        'eq'    { if ($isNum -and "$Exp" -match '^-?\d+$') { return ($n -eq [long]$Exp) } else { return ("$Value".Trim() -eq "$Exp") } }
+        'ne'    { if ($isNum -and "$Exp" -match '^-?\d+$') { return ($n -ne [long]$Exp) } else { return ("$Value".Trim() -ne "$Exp") } }
+        'in'    {
+            foreach ($e in @($Exp)) {
+                if ($isNum -and "$e" -match '^-?\d+$') { if ($n -eq [long]$e) { return $true } }
+                elseif ("$Value".Trim() -eq "$e") { return $true }
+            }
+            return $false
+        }
+        'ge'    { return ($isNum -and $n -ge [long]$Exp) }
+        'le'    { return ($isNum -and $n -le [long]$Exp) }
+        'range' { return ($isNum -and $n -ge [long]$Exp[0] -and $n -le [long]$Exp[1]) }
+        'bits'  { return ($isNum -and (($n -band [long]$Exp[0]) -eq [long]$Exp[0]) -and (($n -band [long]$Exp[1]) -eq 0)) }
+    }
+    return $false
+}
+
+function Format-CtlExpect {
+    param([string]$Op, $Exp)
+    switch ($Op) {
+        'eq'       { return "$Exp" }
+        'ne'       { return "not $Exp" }
+        'in'       { return ('one of: ' + (@($Exp) -join ', ')) }
+        'ge'       { return ">= $Exp" }
+        'le'       { return "<= $Exp" }
+        'range'    { return ('{0} to {1}' -f $Exp[0], $Exp[1]) }
+        'absent'   { return 'value not present' }
+        'empty'    { return '(empty)' }
+        'nonempty' { return 'configured (non-empty)' }
+        'bits'     { return ('bits 0x{0:X} set, 0x{1:X} clear' -f [long]$Exp[0], [long]$Exp[1]) }
+    }
+    return "$Exp"
+}
+
+function Format-CtlValue {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    $a = @($Value)
+    if ($a.Count -eq 0) { return '(empty)' }
+    if ($a.Count -gt 1) { return ($a -join '; ') }
+    if ("$($a[0])" -eq '') { return '(empty)' }
+    return "$($a[0])"
+}
+
+function Format-Nz {
+    param($Value)
+    if ($null -eq $Value) { return 'not set' }
+    return (Format-CtlValue $Value)
+}
+
+function Format-Short {
+    # Every item of a list in one control row - the report enumerates the
+    # full set rather than a sample.
+    param([object[]]$Items)
+    return (@($Items) -join '; ')
+}
+
+function Invoke-RegControl {
+    # Row: Id, Level, Severity, Title, 'Path1|Path2', ValueName, Op, Expected, Default
+    #   Default = the value Windows behaves as if the setting is absent, or
+    #   $null when an absent setting is itself non-compliant.
+    param([object[]]$Row, [string]$Rationale)
+    $id, $lvl, $sev, $title, $paths, $name, $op, $exp = $Row[0..7]
+    $def = $null
+    if ($Row.Count -gt 8) { $def = $Row[8] }
+    $pathList = @("$paths" -split '\|')
+    $v = Get-RegFirst $pathList $name
+    $eff = $v
+    if ($null -eq $v) {
+        if ($op -eq 'absent' -or $op -eq 'empty') { $actual = 'Not present' }
+        elseif ($null -ne $def) { $eff = $def; $actual = "Not configured (OS default: $(Format-CtlValue $def))" }
+        else { $actual = 'Not configured' }
+    } else {
+        $actual = Format-CtlValue $v
+    }
+    $ok = Test-CtlValue $eff $op $exp
+    $status = if ($ok) { 'PASS' } else { 'FAIL' }
+    $where = '{0}\{1}' -f $pathList[0], $name
+    $fix = if ($op -eq 'absent') { "Remove the value $where." }
+           else { "Configure '$title' to the expected value via Group Policy, or set $where = $(Format-CtlExpect $op $exp)." }
+    Add-Control -Id $id -Title $title -Status $status -Level $lvl -Severity $sev `
+        -Expected (Format-CtlExpect $op $exp) -Actual $actual -Remediation $fix -Rationale $Rationale
+}
+
+function Get-SecPolicy {
+    # One secedit export per run, parsed into section -> key -> value. The
+    # v1-style "export per setting" approach costs ~2s each on ATM hardware.
+    if ($null -ne $script:SecPol) { return $script:SecPol }
+    $script:SecPol = @{}
+    $tmp = Join-Path $env:TEMP ('amrs_sec_' + [Guid]::NewGuid().ToString('N') + '.inf')
+    try {
+        $null = & secedit.exe /export /cfg $tmp /areas SECURITYPOLICY USER_RIGHTS /quiet 2>&1
+        $section = ''
+        foreach ($line in (Get-Content -Path $tmp -ErrorAction Stop)) {
+            if ($line -match '^\s*\[(.+)\]\s*$') { $section = $matches[1]; $script:SecPol[$section] = @{}; continue }
+            if ($section -and $line -match '^\s*([^=]+?)\s*=\s*(.*)$') {
+                $script:SecPol[$section][$matches[1]] = $matches[2].Trim().Trim('"')
+            }
+        }
+    } catch {
+        Write-Log "  secedit export failed$(if (-not $script:IsAdmin) { ' (needs elevation)' }): $($_.Exception.Message)" 'WARNING'
+    } finally {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+    return $script:SecPol
+}
+
+$script:WellKnownSids = @{
+    'S-1-1-0'      = 'Everyone'
+    'S-1-5-6'      = 'SERVICE'
+    'S-1-5-7'      = 'ANONYMOUS LOGON'
+    'S-1-5-11'     = 'Authenticated Users'
+    'S-1-5-19'     = 'LOCAL SERVICE'
+    'S-1-5-20'     = 'NETWORK SERVICE'
+    'S-1-5-32-544' = 'Administrators'
+    'S-1-5-32-545' = 'Users'
+    'S-1-5-32-546' = 'Guests'
+    'S-1-5-32-551' = 'Backup Operators'
+    'S-1-5-32-555' = 'Remote Desktop Users'
+    'S-1-5-83-0'   = 'Virtual Machines'
+    'S-1-5-90-0'   = 'Window Manager Group'
+    'S-1-5-113'    = 'Local account'
+    'S-1-5-114'    = 'Local account and member of Administrators'
+    'S-1-5-80-3139157870-2983391045-3678747466-658725712-1809340420' = 'WdiServiceHost'
+}
+
+function Resolve-RightEntry {
+    # secedit lists SIDs as *S-1-..., but unresolvable or local accounts can
+    # appear as bare names. Normalise everything to a SID for comparison.
+    param([string]$Entry)
+    $e = $Entry.Trim().TrimStart('*')
+    $sid = $e
+    if ($e -notmatch '^S-1-') {
+        try { $sid = (New-Object Security.Principal.NTAccount($e)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = $e }
+    }
+    $name = $script:WellKnownSids[$sid]
+    if (-not $name) {
+        try { $name = (New-Object Security.Principal.SecurityIdentifier($sid)).Translate([Security.Principal.NTAccount]).Value } catch { $name = $e }
+    }
+    return @($sid, $name)
+}
+
+function Invoke-RightControl {
+    # Row: Id, Level, Severity, Title, PrivilegeConstant, Mode, @(SIDs)
+    #   only    -> holders must be a subset of the listed SIDs (empty = No One)
+    #   include -> the listed SIDs must all hold the right (deny rights)
+    param([object[]]$Row)
+    $id, $lvl, $sev, $title, $right, $mode, $sids = $Row
+    $pol = Get-SecPolicy
+    if (-not $pol['Privilege Rights'] -and -not $pol['System Access']) {
+        Add-Control -Id $id -Title $title -Status 'ERROR' -Level $lvl -Severity $sev -Expected '-' -Actual 'secedit export unavailable (run elevated)' -Remediation 'Re-run as local Administrator.'
+        return
+    }
+    $raw = ''
+    if ($pol['Privilege Rights']) { $raw = "$($pol['Privilege Rights'][$right])" }
+    $held = @()
+    $heldNames = @()
+    foreach ($e in ($raw -split ',')) {
+        if (-not $e.Trim()) { continue }
+        $r = Resolve-RightEntry $e
+        $held += $r[0]
+        $heldNames += $r[1]
+    }
+    $wantNames = @()
+    foreach ($s in @($sids)) { if ($s) { $n = $script:WellKnownSids[$s]; if (-not $n) { $n = $s }; $wantNames += $n } }
+    $ok = $true
+    if ($mode -eq 'only') {
+        foreach ($h in $held) { if (@($sids) -notcontains $h) { $ok = $false } }
+        $expect = if ($wantNames.Count) { 'Only: ' + ($wantNames -join ', ') } else { 'No One' }
+    } else {
+        foreach ($s in @($sids)) { if ($held -notcontains $s) { $ok = $false } }
+        $expect = 'Includes: ' + ($wantNames -join ', ')
+    }
+    $actual = if ($heldNames.Count) { $heldNames -join ', ' } else { 'No One' }
+    Add-Control -Id $id -Title $title -Status $(if ($ok) { 'PASS' } else { 'FAIL' }) -Level $lvl -Severity $sev `
+        -Expected $expect -Actual $actual `
+        -Remediation "Computer Configuration > Windows Settings > Security Settings > Local Policies > User Rights Assignment > '$title' ($right): set to '$expect'."
+}
+
+function Get-AuditMap {
+    # GUID -> setting bitmask (1 success, 2 failure, 3 both). GUIDs and the
+    # numeric "Setting Value" column are locale-independent, unlike the text
+    # auditpol prints - the v1 regex broke on any non-English terminal.
+    if ($null -ne $script:AuditMap) { return $script:AuditMap }
+    $script:AuditMap = @{}
+    # auditpol needs elevation anyway; the system temp has no spaces, which
+    # keeps /file: clear of native-argument quoting on a profile path.
+    $tdir = Join-Path $env:SystemRoot 'Temp'
+    if (-not $script:IsAdmin -or -not (Test-Path $tdir)) { $tdir = $env:TEMP }
+    $tmp = Join-Path $tdir ('amrs_aud_' + [Guid]::NewGuid().ToString('N') + '.csv')
+    try {
+        $null = & auditpol.exe /backup /file:$tmp 2>&1
+        if (Test-Path $tmp) {
+            foreach ($r in (Import-Csv -Path $tmp)) {
+                $g = "$($r.'Subcategory GUID')".Trim().Trim('{', '}').ToUpper()
+                $sv = "$($r.'Setting Value')".Trim()
+                if ($g -and $sv -match '^\d+$') { $script:AuditMap[$g] = [int]$sv }
+            }
+        }
+    } catch { } finally { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+
+    if ($script:AuditMap.Count -eq 0) {
+        # Fallback: the report format, mapping English inclusion text.
+        try {
+            $lines = @(& auditpol.exe /get /category:* /r 2>$null | Where-Object { "$_".Trim() })
+            foreach ($r in ($lines | ConvertFrom-Csv)) {
+                $g = "$($r.'Subcategory GUID')".Trim().Trim('{', '}').ToUpper()
+                $v = switch -regex ("$($r.'Inclusion Setting')") {
+                    'Success and Failure' { 3; break }
+                    'Success'             { 1; break }
+                    'Failure'             { 2; break }
+                    default               { 0 }
+                }
+                if ($g) { $script:AuditMap[$g] = $v }
+            }
+        } catch { }
+    }
+    return $script:AuditMap
+}
+
+function Get-SvcMap {
+    if ($null -eq $script:SvcMap) {
+        $script:SvcMap = @{}
+        foreach ($s in @(Get-Wmi 'Win32_Service')) { if ($s.Name) { $script:SvcMap[$s.Name.ToLower()] = $s } }
+    }
+    return $script:SvcMap
+}
+
+function Get-WmiNs {
+    param([string]$Namespace, [string]$Class, [string]$Filter)
+    try {
+        if (Test-Cmd 'Get-CimInstance') {
+            if ($Filter) { return Get-CimInstance -Namespace $Namespace -ClassName $Class -Filter $Filter -ErrorAction Stop }
+            return Get-CimInstance -Namespace $Namespace -ClassName $Class -ErrorAction Stop
+        }
+        if ($Filter) { return Get-WmiObject -Namespace $Namespace -Class $Class -Filter $Filter -ErrorAction Stop }
+        return Get-WmiObject -Namespace $Namespace -Class $Class -ErrorAction Stop
+    } catch { return $null }
+}
+
+function Get-DriverStart {
+    # Start value of a service/driver key: 0 boot, 1 system, 2 auto, 3 manual,
+    # 4 disabled, $null = not installed. Covers kernel drivers (srv, mrxsmb10,
+    # USBSTOR) that Win32_Service does not list.
+    param([string]$Name)
+    return Get-RegValue "HKLM:\SYSTEM\CurrentControlSet\Services\$Name" 'Start'
+}
+
+
+# ============================================================
+#  PHASE 16 : SECURITY BASELINE BENCHMARK
+# ============================================================
+
+Invoke-Phase 16 $(if ($WindowsOnly) { 'SECURITY BASELINE BENCHMARK (Windows only)' } else { 'SECURITY BASELINE BENCHMARK (Windows L1/L2 + ATM profile)' }) {
+
+    $os = Get-OsInfo
+    $osVer = $null
+    try { $osVer = [Version]"$($os.Version)" } catch { }
+    $osMajor = if ($osVer) { $osVer.Major } else { 10 }
+    $osIs81Plus = ($osVer -and ($osVer.Major -gt 6 -or ($osVer.Major -eq 6 -and $osVer.Minor -ge 3)))
+
+    # Pre-load the shared data sources once.
+    $pol  = Get-SecPolicy
+    $sa   = $pol['System Access']
+    $svcs = Get-SvcMap
+
+    # ------------------------------------------------------------
+    Write-SubBanner '1. Account Policies'
+    # ------------------------------------------------------------
+    $acct = @(
+        @('1.1',  'L1', 'MEDIUM', "Enforce password history",                           'PasswordHistorySize',   'ge',    24),
+        @('1.2',  'L1', 'MEDIUM', "Maximum password age",                               'MaximumPasswordAge',    'range', @(1, 365)),
+        @('1.3',  'L1', 'LOW',    "Minimum password age",                               'MinimumPasswordAge',    'ge',    1),
+        @('1.4',  'L1', 'HIGH',   "Minimum password length",                            'MinimumPasswordLength', 'ge',    14),
+        @('1.5',  'L1', 'HIGH',   "Password must meet complexity requirements",         'PasswordComplexity',    'eq',    1),
+        @('1.6',  'L1', 'HIGH',   "Store passwords using reversible encryption",        'ClearTextPassword',     'eq',    0),
+        @('1.7',  'L1', 'MEDIUM', "Account lockout duration (minutes)",                 'LockoutDuration',       'ge',    15),
+        @('1.8',  'L1', 'HIGH',   "Account lockout threshold (invalid logon attempts)", 'LockoutBadCount',       'range', @(1, 5)),
+        @('1.9',  'L1', 'MEDIUM', "Reset account lockout counter after (minutes)",      'ResetLockoutCount',     'ge',    15)
+    )
+    foreach ($r in $acct) {
+        if (-not $sa) {
+            Add-Control -Id $r[0] -Title $r[3] -Status 'ERROR' -Level $r[1] -Severity $r[2] -Expected (Format-CtlExpect $r[5] $r[6]) -Actual 'secedit export unavailable (run elevated)' -Remediation 'Re-run as local Administrator.'
+            continue
+        }
+        $v = $sa[$r[4]]
+        $actual = if ($null -eq $v) { 'Not defined' } else { $v }
+        # MaximumPasswordAge -1 = "never expires"; LockoutDuration -1 = until an admin unlocks (compliant).
+        if ($r[4] -eq 'LockoutDuration' -and $v -eq '-1') { $ok = $true; $actual = '-1 (until unlocked by an administrator)' }
+        else { $ok = Test-CtlValue $v $r[5] $r[6] }
+        Add-Control -Id $r[0] -Title $r[3] -Status $(if ($ok) { 'PASS' } else { 'FAIL' }) -Level $r[1] -Severity $r[2] `
+            -Expected (Format-CtlExpect $r[5] $r[6]) -Actual $actual `
+            -Remediation "Computer Configuration > Windows Settings > Security Settings > Account Policies > '$($r[3])': set to $(Format-CtlExpect $r[5] $r[6])."
+    }
+    Invoke-RegControl @('1.10', 'L1', 'LOW', 'Relax minimum password length limits (allows > 14 characters)',
+        'HKLM:\SYSTEM\CurrentControlSet\Control\SAM', 'RelaxMinimumPasswordLengthLimits', 'eq', 1, $null)
+
+    # ------------------------------------------------------------
+    Write-SubBanner '2. User Rights Assignment'
+    # ------------------------------------------------------------
+    $A = 'S-1-5-32-544'; $U = 'S-1-5-32-545'; $G = 'S-1-5-32-546'; $RDU = 'S-1-5-32-555'
+    $LS = 'S-1-5-19'; $NS = 'S-1-5-20'; $SVC = 'S-1-5-6'; $LA = 'S-1-5-113'
+    $WDI = 'S-1-5-80-3139157870-2983391045-3678747466-658725712-1809340420'
+    $rights = @(
+        @('2.1',  'L1', 'HIGH',     'Access Credential Manager as a trusted caller',  'SeTrustedCredManAccessPrivilege', 'only', @()),
+        @('2.2',  'L1', 'HIGH',     'Access this computer from the network',          'SeNetworkLogonRight',             'only', @($A, $RDU)),
+        @('2.3',  'L1', 'CRITICAL', 'Act as part of the operating system',            'SeTcbPrivilege',                  'only', @()),
+        @('2.4',  'L1', 'MEDIUM',   'Adjust memory quotas for a process',             'SeIncreaseQuotaPrivilege',        'only', @($A, $LS, $NS)),
+        @('2.5',  'L1', 'MEDIUM',   'Allow log on locally',                           'SeInteractiveLogonRight',         'only', @($A, $U)),
+        @('2.6',  'L1', 'HIGH',     'Allow log on through Remote Desktop Services',   'SeRemoteInteractiveLogonRight',   'only', @($A, $RDU)),
+        @('2.7',  'L1', 'HIGH',     'Back up files and directories',                  'SeBackupPrivilege',               'only', @($A)),
+        @('2.8',  'L1', 'LOW',      'Change the system time',                         'SeSystemtimePrivilege',           'only', @($A, $LS)),
+        @('2.9',  'L1', 'LOW',      'Change the time zone',                           'SeTimeZonePrivilege',             'only', @($A, $LS, $U)),
+        @('2.10', 'L1', 'MEDIUM',   'Create a pagefile',                              'SeCreatePagefilePrivilege',       'only', @($A)),
+        @('2.11', 'L1', 'CRITICAL', 'Create a token object',                          'SeCreateTokenPrivilege',          'only', @()),
+        @('2.12', 'L1', 'MEDIUM',   'Create global objects',                          'SeCreateGlobalPrivilege',         'only', @($A, $LS, $NS, $SVC)),
+        @('2.13', 'L1', 'MEDIUM',   'Create permanent shared objects',                'SeCreatePermanentPrivilege',      'only', @()),
+        @('2.14', 'L1', 'MEDIUM',   'Create symbolic links',                          'SeCreateSymbolicLinkPrivilege',   'only', @($A, 'S-1-5-83-0')),
+        @('2.15', 'L1', 'CRITICAL', 'Debug programs',                                 'SeDebugPrivilege',                'only', @($A)),
+        @('2.16', 'L1', 'HIGH',     'Deny access to this computer from the network',  'SeDenyNetworkLogonRight',         'include', @($G, $LA)),
+        @('2.17', 'L1', 'MEDIUM',   'Deny log on as a batch job',                     'SeDenyBatchLogonRight',           'include', @($G)),
+        @('2.18', 'L1', 'MEDIUM',   'Deny log on as a service',                       'SeDenyServiceLogonRight',         'include', @($G)),
+        @('2.19', 'L1', 'MEDIUM',   'Deny log on locally',                            'SeDenyInteractiveLogonRight',     'include', @($G)),
+        @('2.20', 'L1', 'HIGH',     'Deny log on through Remote Desktop Services',    'SeDenyRemoteInteractiveLogonRight', 'include', @($G, $LA)),
+        @('2.21', 'L1', 'HIGH',     'Enable accounts to be trusted for delegation',   'SeEnableDelegationPrivilege',     'only', @()),
+        @('2.22', 'L1', 'MEDIUM',   'Force shutdown from a remote system',            'SeRemoteShutdownPrivilege',       'only', @($A)),
+        @('2.23', 'L1', 'MEDIUM',   'Generate security audits',                       'SeAuditPrivilege',                'only', @($LS, $NS)),
+        @('2.24', 'L1', 'HIGH',     'Impersonate a client after authentication',      'SeImpersonatePrivilege',          'only', @($A, $LS, $NS, $SVC)),
+        @('2.25', 'L1', 'LOW',      'Increase scheduling priority',                   'SeIncreaseBasePriorityPrivilege', 'only', @($A, 'S-1-5-90-0')),
+        @('2.26', 'L1', 'CRITICAL', 'Load and unload device drivers',                 'SeLoadDriverPrivilege',           'only', @($A)),
+        @('2.27', 'L1', 'MEDIUM',   'Lock pages in memory',                           'SeLockMemoryPrivilege',           'only', @()),
+        @('2.28', 'L1', 'HIGH',     'Manage auditing and security log',               'SeSecurityPrivilege',             'only', @($A)),
+        @('2.29', 'L1', 'MEDIUM',   'Modify an object label',                         'SeRelabelPrivilege',              'only', @()),
+        @('2.30', 'L1', 'HIGH',     'Modify firmware environment values',             'SeSystemEnvironmentPrivilege',    'only', @($A)),
+        @('2.31', 'L1', 'HIGH',     'Perform volume maintenance tasks',               'SeManageVolumePrivilege',         'only', @($A)),
+        @('2.32', 'L1', 'LOW',      'Profile single process',                         'SeProfileSingleProcessPrivilege', 'only', @($A)),
+        @('2.33', 'L1', 'LOW',      'Profile system performance',                     'SeSystemProfilePrivilege',        'only', @($A, $WDI)),
+        @('2.34', 'L1', 'HIGH',     'Replace a process level token',                  'SeAssignPrimaryTokenPrivilege',   'only', @($LS, $NS)),
+        @('2.35', 'L1', 'HIGH',     'Restore files and directories',                  'SeRestorePrivilege',              'only', @($A)),
+        @('2.36', 'L1', 'MEDIUM',   'Shut down the system',                           'SeShutdownPrivilege',             'only', @($A, $U)),
+        @('2.37', 'L1', 'HIGH',     'Take ownership of files or other objects',       'SeTakeOwnershipPrivilege',        'only', @($A))
+    )
+    foreach ($r in $rights) { Invoke-RightControl $r }
+
+    # ------------------------------------------------------------
+    Write-SubBanner '3. Security Options'
+    # ------------------------------------------------------------
+    if ($sa) {
+        $secAcct = @(
+            @('3.1', 'L1', 'MEDIUM', 'Accounts: Administrator account status',          'EnableAdminAccount',        'eq', 0),
+            @('3.2', 'L1', 'HIGH',   'Accounts: Guest account status',                  'EnableGuestAccount',        'eq', 0),
+            @('3.3', 'L1', 'LOW',    'Accounts: Rename administrator account',          'NewAdministratorName',      'ne', 'Administrator'),
+            @('3.4', 'L1', 'LOW',    'Accounts: Rename guest account',                  'NewGuestName',              'ne', 'Guest'),
+            @('3.5', 'L1', 'MEDIUM', 'Network access: Allow anonymous SID/Name translation', 'LSAAnonymousNameLookup', 'eq', 0),
+            @('3.6', 'L1', 'LOW',    'Network security: Force logoff when logon hours expire', 'ForceLogoffWhenHourExpire', 'eq', 1)
+        )
+        foreach ($r in $secAcct) {
+            $v = $sa[$r[4]]
+            Add-Control -Id $r[0] -Title $r[3] -Status $(if (Test-CtlValue $v $r[5] $r[6]) { 'PASS' } else { 'FAIL' }) `
+                -Level $r[1] -Severity $r[2] -Expected (Format-CtlExpect $r[5] $r[6]) -Actual $(if ($null -eq $v) { 'Not defined' } else { $v }) `
+                -Remediation "Computer Configuration > Windows Settings > Security Settings > Local Policies > Security Options > '$($r[3])'."
+        }
+    } else {
+        Add-Control -Id '3.1' -Title 'Accounts / anonymous-access security options (secedit)' -Status 'ERROR' -Expected '-' -Actual 'secedit export unavailable (run elevated)' -Remediation 'Re-run as local Administrator.'
+    }
+
+    $LSA  = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+    $MSV  = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0'
+    $SYSP = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    $WL   = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    $WKS  = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters'
+    $SRV  = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanManServer\Parameters'
+    $SM   = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+    $secOpts = @(
+        @('3.7',  'L1', 'HIGH',   'Accounts: Limit local account use of blank passwords to console logon only', $LSA, 'LimitBlankPasswordUse', 'eq', 1, 1),
+        @('3.8',  'L1', 'MEDIUM', 'Audit: Force audit policy subcategory settings to override category settings', $LSA, 'SCENoApplyLegacyAuditPolicy', 'eq', 1, $null),
+        @('3.9',  'L1', 'LOW',    'Audit: Shut down system immediately if unable to log security audits', $LSA, 'CrashOnAuditFail', 'eq', 0, 0),
+        @('3.10', 'L1', 'LOW',    'Interactive logon: Do not require CTRL+ALT+DEL', $SYSP, 'DisableCAD', 'eq', 0, $null),
+        @('3.11', 'L1', 'MEDIUM', "Interactive logon: Don't display last signed-in", $SYSP, 'DontDisplayLastUserName', 'eq', 1, 0),
+        @('3.12', 'L1', 'MEDIUM', 'Interactive logon: Machine inactivity limit (seconds)', $SYSP, 'InactivityTimeoutSecs', 'range', @(1, 900), $null),
+        @('3.13', 'L1', 'LOW',    'Interactive logon: Message text for users attempting to log on', $SYSP, 'LegalNoticeText', 'nonempty', $null, $null),
+        @('3.14', 'L1', 'LOW',    'Interactive logon: Message title for users attempting to log on', $SYSP, 'LegalNoticeCaption', 'nonempty', $null, $null),
+        @('3.15', 'L2', 'MEDIUM', 'Interactive logon: Number of previous logons to cache', $WL, 'CachedLogonsCount', 'le', 4, 10),
+        @('3.16', 'L1', 'LOW',    'Interactive logon: Prompt user to change password before expiration (days)', $WL, 'PasswordExpiryWarning', 'range', @(5, 14), 5),
+        @('3.17', 'L1', 'LOW',    'Interactive logon: Smart card removal behavior', $WL, 'ScRemoveOption', 'in', @('1', '2', '3'), '0'),
+        @('3.18', 'L1', 'HIGH',   'Microsoft network client: Digitally sign communications (always)', $WKS, 'RequireSecuritySignature', 'eq', 1, 0),
+        @('3.19', 'L1', 'MEDIUM', 'Microsoft network client: Digitally sign communications (if server agrees)', $WKS, 'EnableSecuritySignature', 'eq', 1, 1),
+        @('3.20', 'L1', 'HIGH',   'Microsoft network client: Send unencrypted password to third-party SMB servers', $WKS, 'EnablePlainTextPassword', 'eq', 0, 0),
+        @('3.21', 'L1', 'LOW',    'Microsoft network server: Idle time before suspending session (minutes)', $SRV, 'AutoDisconnect', 'le', 15, 15),
+        @('3.22', 'L1', 'HIGH',   'Microsoft network server: Digitally sign communications (always)', $SRV, 'RequireSecuritySignature', 'eq', 1, 0),
+        @('3.23', 'L1', 'MEDIUM', 'Microsoft network server: Digitally sign communications (if client agrees)', $SRV, 'EnableSecuritySignature', 'eq', 1, 0),
+        @('3.24', 'L1', 'LOW',    'Microsoft network server: Disconnect clients when logon hours expire', $SRV, 'enableforcedlogoff', 'eq', 1, 1),
+        @('3.25', 'L1', 'LOW',    'Microsoft network server: Server SPN target name validation level', $SRV, 'SmbServerNameHardeningLevel', 'ge', 1, 0),
+        @('3.26', 'L1', 'HIGH',   'Network access: Do not allow anonymous enumeration of SAM accounts', $LSA, 'RestrictAnonymousSAM', 'eq', 1, 1),
+        @('3.27', 'L1', 'HIGH',   'Network access: Do not allow anonymous enumeration of SAM accounts and shares', $LSA, 'RestrictAnonymous', 'eq', 1, 0),
+        @('3.28', 'L1', 'MEDIUM', 'Network access: Do not allow storage of passwords and credentials for network authentication', $LSA, 'DisableDomainCreds', 'eq', 1, 0),
+        @('3.29', 'L1', 'HIGH',   'Network access: Let Everyone permissions apply to anonymous users', $LSA, 'EveryoneIncludesAnonymous', 'eq', 0, 0),
+        @('3.30', 'L1', 'HIGH',   'Network access: Named Pipes that can be accessed anonymously', $SRV, 'NullSessionPipes', 'empty', $null, $null),
+        @('3.31', 'L1', 'HIGH',   'Network access: Restrict anonymous access to Named Pipes and Shares', $SRV, 'RestrictNullSessAccess', 'eq', 1, 1),
+        @('3.32', 'L1', 'HIGH',   'Network access: Restrict clients allowed to make remote calls to SAM', $LSA, 'restrictremotesam', 'eq', 'O:BAG:BAD:(A;;RC;;;BA)', $null),
+        @('3.33', 'L1', 'HIGH',   'Network access: Shares that can be accessed anonymously', $SRV, 'NullSessionShares', 'empty', $null, $null),
+        @('3.34', 'L1', 'MEDIUM', 'Network access: Sharing and security model for local accounts (Classic)', $LSA, 'ForceGuest', 'eq', 0, 0),
+        @('3.35', 'L1', 'LOW',    'Network security: Allow Local System to use computer identity for NTLM', $LSA, 'UseMachineId', 'eq', 1, $null),
+        @('3.36', 'L1', 'MEDIUM', 'Network security: Allow LocalSystem NULL session fallback', $MSV, 'AllowNullSessionFallback', 'eq', 0, 0),
+        @('3.37', 'L1', 'LOW',    'Network security: Allow PKU2U authentication requests to use online identities', "$LSA\pku2u", 'AllowOnlineID', 'eq', 0, $null),
+        @('3.38', 'L1', 'MEDIUM', 'Network security: Configure encryption types allowed for Kerberos (AES only)', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Kerberos\Parameters', 'SupportedEncryptionTypes', 'bits', @(24, 7), $null),
+        @('3.39', 'L1', 'HIGH',   'Network security: Do not store LAN Manager hash value on next password change', $LSA, 'NoLMHash', 'eq', 1, 1),
+        @('3.40', 'L1', 'HIGH',   'Network security: LAN Manager authentication level (NTLMv2 only, refuse LM & NTLM)', $LSA, 'LmCompatibilityLevel', 'eq', 5, 3),
+        @('3.41', 'L1', 'MEDIUM', 'Network security: LDAP client signing requirements', 'HKLM:\SYSTEM\CurrentControlSet\Services\LDAP', 'LDAPClientIntegrity', 'ge', 1, 1),
+        @('3.42', 'L1', 'MEDIUM', 'Network security: Minimum session security for NTLM SSP clients (NTLMv2 + 128-bit)', $MSV, 'NTLMMinClientSec', 'eq', 537395200, $null),
+        @('3.43', 'L1', 'MEDIUM', 'Network security: Minimum session security for NTLM SSP servers (NTLMv2 + 128-bit)', $MSV, 'NTLMMinServerSec', 'eq', 537395200, $null),
+        @('3.44', 'L1', 'MEDIUM', 'Shutdown: Allow system to be shut down without having to log on', $SYSP, 'ShutdownWithoutLogon', 'eq', 0, $null),
+        @('3.45', 'L1', 'LOW',    'System objects: Require case insensitivity for non-Windows subsystems', "$SM\Kernel", 'ObCaseInsensitive', 'eq', 1, 1),
+        @('3.46', 'L1', 'MEDIUM', 'System objects: Strengthen default permissions of internal system objects', $SM, 'ProtectionMode', 'eq', 1, 1),
+        @('3.47', 'L1', 'HIGH',   'UAC: Admin Approval Mode for the Built-in Administrator account', $SYSP, 'FilterAdministratorToken', 'eq', 1, 0),
+        @('3.48', 'L1', 'HIGH',   'UAC: Behavior of the elevation prompt for administrators (consent/credentials on secure desktop)', $SYSP, 'ConsentPromptBehaviorAdmin', 'in', @(1, 2), 5),
+        @('3.49', 'L1', 'MEDIUM', 'UAC: Behavior of the elevation prompt for standard users (automatically deny)', $SYSP, 'ConsentPromptBehaviorUser', 'eq', 0, 3),
+        @('3.50', 'L1', 'MEDIUM', 'UAC: Detect application installations and prompt for elevation', $SYSP, 'EnableInstallerDetection', 'eq', 1, 1),
+        @('3.51', 'L1', 'MEDIUM', 'UAC: Only elevate UIAccess applications installed in secure locations', $SYSP, 'EnableSecureUIAPaths', 'eq', 1, 1),
+        @('3.52', 'L1', 'CRITICAL', 'UAC: Run all administrators in Admin Approval Mode (UAC enabled)', $SYSP, 'EnableLUA', 'eq', 1, 1),
+        @('3.53', 'L1', 'MEDIUM', 'UAC: Switch to the secure desktop when prompting for elevation', $SYSP, 'PromptOnSecureDesktop', 'eq', 1, 1),
+        @('3.54', 'L1', 'LOW',    'UAC: Virtualize file and registry write failures to per-user locations', $SYSP, 'EnableVirtualization', 'eq', 1, 1),
+        @('3.55', 'L1', 'HIGH',   'UAC: Apply UAC restrictions to local accounts on network logons', $SYSP, 'LocalAccountTokenFilterPolicy', 'eq', 0, 0)
+    )
+    foreach ($r in $secOpts) { Invoke-RegControl $r }
+
+    # ------------------------------------------------------------
+    Write-SubBanner '4. System Services'
+    # ------------------------------------------------------------
+    $svcList = @(
+        @('4.1',  'L1', 'MEDIUM', 'Browser',        'Computer Browser'),
+        @('4.2',  'L1', 'HIGH',   'IISADMIN',       'IIS Admin Service'),
+        @('4.3',  'L1', 'LOW',    'irmon',          'Infrared monitor service'),
+        @('4.4',  'L1', 'MEDIUM', 'SharedAccess',   'Internet Connection Sharing (ICS)'),
+        @('4.5',  'L1', 'MEDIUM', 'LxssManager',    'LxssManager (Windows Subsystem for Linux)'),
+        @('4.6',  'L1', 'HIGH',   'FTPSVC',         'Microsoft FTP Service'),
+        @('4.7',  'L1', 'HIGH',   'sshd',           'OpenSSH SSH Server'),
+        @('4.8',  'L1', 'LOW',    'RpcLocator',     'Remote Procedure Call (RPC) Locator'),
+        @('4.9',  'L1', 'MEDIUM', 'RemoteAccess',   'Routing and Remote Access'),
+        @('4.10', 'L1', 'MEDIUM', 'simptcp',        'Simple TCP/IP Services'),
+        @('4.11', 'L1', 'MEDIUM', 'sacsvr',         'Special Administration Console Helper'),
+        @('4.12', 'L1', 'MEDIUM', 'SSDPSRV',        'SSDP Discovery'),
+        @('4.13', 'L1', 'MEDIUM', 'upnphost',       'UPnP Device Host'),
+        @('4.14', 'L1', 'HIGH',   'WMSvc',          'Web Management Service'),
+        @('4.15', 'L1', 'LOW',    'WMPNetworkSvc',  'Windows Media Player Network Sharing Service'),
+        @('4.16', 'L1', 'MEDIUM', 'icssvc',         'Windows Mobile Hotspot Service'),
+        @('4.17', 'L1', 'HIGH',   'W3SVC',          'World Wide Web Publishing Service'),
+        @('4.18', 'L1', 'LOW',    'XboxGipSvc',     'Xbox Accessory Management Service'),
+        @('4.19', 'L1', 'LOW',    'XblAuthManager', 'Xbox Live Auth Manager'),
+        @('4.20', 'L1', 'LOW',    'XblGameSave',    'Xbox Live Game Save'),
+        @('4.21', 'L1', 'LOW',    'XboxNetApiSvc',  'Xbox Live Networking Service'),
+        @('4.22', 'L1', 'HIGH',   'TlntSvr',        'Telnet'),
+        @('4.23', 'L1', 'MEDIUM', 'SNMP',           'SNMP Service'),
+        @('4.24', 'L2', 'HIGH',   'RemoteRegistry', 'Remote Registry'),
+        @('4.25', 'L2', 'MEDIUM', 'WinRM',          'Windows Remote Management (WS-Management)'),
+        @('4.26', 'L2', 'MEDIUM', 'Spooler',        'Print Spooler'),
+        @('4.27', 'L2', 'MEDIUM', 'TermService',    'Remote Desktop Services'),
+        @('4.28', 'L2', 'LOW',    'SessionEnv',     'Remote Desktop Configuration'),
+        @('4.29', 'L2', 'LOW',    'UmRdpService',   'Remote Desktop Services UserMode Port Redirector'),
+        @('4.30', 'L2', 'LOW',    'WerSvc',         'Windows Error Reporting Service'),
+        @('4.31', 'L2', 'LOW',    'Wecsvc',         'Windows Event Collector'),
+        @('4.32', 'L2', 'LOW',    'lfsvc',          'Geolocation Service'),
+        @('4.33', 'L2', 'LOW',    'MapsBroker',     'Downloaded Maps Manager'),
+        @('4.34', 'L2', 'LOW',    'lltdsvc',        'Link-Layer Topology Discovery Mapper'),
+        @('4.35', 'L2', 'LOW',    'MSiSCSI',        'Microsoft iSCSI Initiator Service'),
+        @('4.36', 'L2', 'LOW',    'PushToInstall',  'Windows PushToInstall Service'),
+        @('4.37', 'L2', 'LOW',    'WpnService',     'Windows Push Notifications System Service')
+    )
+    foreach ($r in $svcList) {
+        $s = $svcs[$r[3].ToLower()]
+        if ($null -eq $s) { $ok = $true; $actual = 'Not installed' }
+        else {
+            $ok = ("$($s.StartMode)" -eq 'Disabled')
+            $actual = 'StartMode={0}, State={1}' -f $s.StartMode, $s.State
+        }
+        Add-Control -Id $r[0] -Title ("{0} ({1}) is disabled or not installed" -f $r[4], $r[3]) `
+            -Status $(if ($ok) { 'PASS' } else { 'FAIL' }) -Level $r[1] -Severity $r[2] `
+            -Expected 'Disabled or Not Installed' -Actual $actual `
+            -Remediation ("Stop-Service {0} -Force; Set-Service {0} -StartupType Disabled  (or Group Policy > System Services)." -f $r[3])
+    }
+
+    # ------------------------------------------------------------
+    Write-SubBanner '5. Windows Defender Firewall'
+    # ------------------------------------------------------------
+    $fwProfiles = @(@('Domain', 'DomainProfile', 'DomainProfile'), @('Private', 'PrivateProfile', 'StandardProfile'), @('Public', 'PublicProfile', 'PublicProfile'))
+    $fwBase = 0
+    foreach ($p in $fwProfiles) {
+        $polKey = "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$($p[1])"
+        $locKey = "HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\$($p[2])"
+        $paths  = "$polKey|$locKey"
+        $logs   = "$polKey\Logging|$locKey\Logging"
+        $n = $p[0]
+        $fwRows = @(
+            @(('5.{0}' -f ($fwBase + 1)), 'L1', 'HIGH',   "Firewall ($n): Firewall state",                           $paths, 'EnableFirewall',          'eq', 1, 1),
+            @(('5.{0}' -f ($fwBase + 2)), 'L1', 'HIGH',   "Firewall ($n): Inbound connections (Block)",              $paths, 'DefaultInboundAction',    'eq', 1, 1),
+            @(('5.{0}' -f ($fwBase + 3)), 'L1', 'LOW',    "Firewall ($n): Outbound connections (baseline: Allow)", $paths, 'DefaultOutboundAction', 'in', @(0, 1), 0),
+            @(('5.{0}' -f ($fwBase + 4)), 'L1', 'LOW',    "Firewall ($n): Display a notification (No)",              $paths, 'DisableNotifications',    'eq', 1, $null),
+            @(('5.{0}' -f ($fwBase + 5)), 'L1', 'LOW',    "Firewall ($n): Logging - size limit (KB)",                $logs,  'LogFileSize',             'ge', 16384, 4096),
+            @(('5.{0}' -f ($fwBase + 6)), 'L1', 'MEDIUM', "Firewall ($n): Logging - log dropped packets",            $logs,  'LogDroppedPackets',       'eq', 1, 0),
+            @(('5.{0}' -f ($fwBase + 7)), 'L1', 'LOW',    "Firewall ($n): Logging - log successful connections",     $logs,  'LogSuccessfulConnections', 'eq', 1, 0)
+        )
+        foreach ($r in $fwRows) { Invoke-RegControl $r }
+        $fwBase += 7
+    }
+
+    # ------------------------------------------------------------
+    Write-SubBanner '6. Advanced Audit Policy'
+    # ------------------------------------------------------------
+    $amap = Get-AuditMap
+    $gs = '-69AE-11D9-BED3-505054503030'
+    $audit = @(
+        @('6.1',  'MEDIUM', 'Account Logon: Credential Validation',                 '0CCE923F', 3),
+        @('6.2',  'LOW',    'Account Management: Application Group Management',     '0CCE9239', 3),
+        @('6.3',  'MEDIUM', 'Account Management: Security Group Management',        '0CCE9237', 1),
+        @('6.4',  'MEDIUM', 'Account Management: User Account Management',          '0CCE9235', 3),
+        @('6.5',  'MEDIUM', 'Detailed Tracking: Plug and Play Events',              '0CCE9248', 1),
+        @('6.6',  'MEDIUM', 'Detailed Tracking: Process Creation',                  '0CCE922B', 1),
+        @('6.7',  'MEDIUM', 'Logon/Logoff: Account Lockout',                        '0CCE9217', 2),
+        @('6.8',  'LOW',    'Logon/Logoff: Group Membership',                       '0CCE9249', 1),
+        @('6.9',  'LOW',    'Logon/Logoff: Logoff',                                 '0CCE9216', 1),
+        @('6.10', 'MEDIUM', 'Logon/Logoff: Logon',                                  '0CCE9215', 3),
+        @('6.11', 'LOW',    'Logon/Logoff: Other Logon/Logoff Events',              '0CCE921C', 3),
+        @('6.12', 'MEDIUM', 'Logon/Logoff: Special Logon',                          '0CCE921B', 1),
+        @('6.13', 'LOW',    'Object Access: Detailed File Share',                   '0CCE9244', 2),
+        @('6.14', 'LOW',    'Object Access: File Share',                            '0CCE9224', 3),
+        @('6.15', 'LOW',    'Object Access: Other Object Access Events',            '0CCE9227', 3),
+        @('6.16', 'HIGH',   'Object Access: Removable Storage',                     '0CCE9245', 3),
+        @('6.17', 'MEDIUM', 'Policy Change: Audit Policy Change',                   '0CCE922F', 1),
+        @('6.18', 'LOW',    'Policy Change: Authentication Policy Change',          '0CCE9230', 1),
+        @('6.19', 'LOW',    'Policy Change: Authorization Policy Change',           '0CCE9231', 1),
+        @('6.20', 'LOW',    'Policy Change: MPSSVC Rule-Level Policy Change',       '0CCE9232', 3),
+        @('6.21', 'LOW',    'Policy Change: Other Policy Change Events',            '0CCE9234', 2),
+        @('6.22', 'MEDIUM', 'Privilege Use: Sensitive Privilege Use',               '0CCE9228', 3),
+        @('6.23', 'LOW',    'System: IPsec Driver',                                 '0CCE9213', 3),
+        @('6.24', 'LOW',    'System: Other System Events',                          '0CCE9214', 3),
+        @('6.25', 'LOW',    'System: Security State Change',                        '0CCE9210', 1),
+        @('6.26', 'MEDIUM', 'System: Security System Extension',                    '0CCE9211', 1),
+        @('6.27', 'MEDIUM', 'System: System Integrity',                             '0CCE9212', 3)
+    )
+    $auditText = @{ 0 = 'No Auditing'; 1 = 'Success'; 2 = 'Failure'; 3 = 'Success and Failure' }
+    foreach ($r in $audit) {
+        $req = [int]$r[4]
+        $expect = $auditText[$req]
+        if ($req -ne 3) { $expect = "Include $expect" }
+        if ($amap.Count -eq 0) {
+            Add-Control -Id $r[0] -Title "Audit $($r[2])" -Status 'ERROR' -Level 'L1' -Severity $r[1] -Expected $expect `
+                -Actual 'auditpol unavailable (run elevated)' -Remediation 'Re-run as local Administrator.'
+            continue
+        }
+        $g = ($r[3] + $gs).ToUpper()
+        $cur = 0
+        if ($amap.ContainsKey($g)) { $cur = [int]$amap[$g] }
+        $ok = (($cur -band $req) -eq $req)
+        Add-Control -Id $r[0] -Title "Audit $($r[2])" -Status $(if ($ok) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity $r[1] `
+            -Expected $expect -Actual $auditText[$cur] `
+            -Remediation ("auditpol /set /subcategory:`"{{{0}}}`" {1}  (Advanced Audit Policy Configuration > {2})" -f $g, $(switch ($req) { 1 { '/success:enable' } 2 { '/failure:enable' } default { '/success:enable /failure:enable' } }), $r[2])
+    }
+
+    # ------------------------------------------------------------
+    Write-SubBanner '7. Network Hardening'
+    # ------------------------------------------------------------
+    $TCP  = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'
+    $TCP6 = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters'
+    $NBT  = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters'
+    $guestDef = if ($osMajor -ge 10) { 0 } else { $null }
+    $net = @(
+        @('7.1', 'L1', 'HIGH',   'Turn off multicast name resolution (LLMNR)', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient', 'EnableMulticast', 'eq', 0, $null),
+        @('7.2', 'L1', 'MEDIUM', 'Turn off mDNS name resolution', 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters', 'EnableMDNS', 'eq', 0, $null),
+        @('7.3', 'L1', 'HIGH',   'NetBT NodeType configuration: P-node (no broadcast name resolution)', $NBT, 'NodeType', 'eq', 2, $null),
+        @('7.4', 'L1', 'LOW',    'MSS: NoNameReleaseOnDemand', $NBT, 'NoNameReleaseOnDemand', 'eq', 1, $null),
+        @('7.5', 'L1', 'MEDIUM', 'MSS: DisableIPSourceRouting (IPv4) - highest protection', $TCP, 'DisableIPSourceRouting', 'eq', 2, $null),
+        @('7.6', 'L1', 'MEDIUM', 'MSS: DisableIPSourceRouting (IPv6) - highest protection', $TCP6, 'DisableIPSourceRouting', 'eq', 2, $null),
+        @('7.7', 'L1', 'MEDIUM', 'MSS: EnableICMPRedirect - disabled', $TCP, 'EnableICMPRedirect', 'eq', 0, 1),
+        @('7.8', 'L2', 'LOW',    'MSS: PerformRouterDiscovery - disabled', $TCP, 'PerformRouterDiscovery', 'eq', 0, $null),
+        @('7.9', 'L1', 'HIGH',   'Enable insecure guest logons (SMB) - disabled', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation', 'AllowInsecureGuestAuth', 'eq', 0, $guestDef),
+        @('7.10', 'L2', 'LOW',   'IPv6 disabled where not required', $TCP6, 'DisabledComponents', 'eq', 255, $null)
+    )
+    foreach ($r in $net) { Invoke-RegControl $r }
+
+    # SMBv1 - read the driver start values; works on WES7 where
+    # Get-WindowsOptionalFeature does not exist.
+    $srv1 = Get-DriverStart 'srv'
+    $srvReg = Get-RegValue $SRV 'SMB1'
+    $ok = ($null -eq $srv1 -or $srv1 -eq 4 -or $srvReg -eq 0)
+    Add-Control -Id '7.11' -Title 'SMBv1 server is disabled' -Status $(if ($ok) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'HIGH' `
+        -Expected 'srv driver disabled/absent, or LanmanServer SMB1 = 0' `
+        -Actual ('srv Start={0}; LanmanServer SMB1={1}' -f $(if ($null -eq $srv1) { 'not installed' } else { $srv1 }), $(if ($null -eq $srvReg) { 'not set' } else { $srvReg })) `
+        -Remediation 'Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol  (or set HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters\SMB1 = 0 on Windows 7).' `
+        -Rationale 'SMBv1 is the transport for EternalBlue-class wormable RCE.'
+    $mrx = Get-DriverStart 'mrxsmb10'
+    Add-Control -Id '7.12' -Title 'SMBv1 client driver (mrxsmb10) is disabled' -Status $(if ($null -eq $mrx -or $mrx -eq 4) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'MEDIUM' `
+        -Expected 'Start = 4 (Disabled) or not installed' -Actual $(if ($null -eq $mrx) { 'Not installed' } else { "Start=$mrx" }) `
+        -Remediation 'Set HKLM\SYSTEM\CurrentControlSet\Services\mrxsmb10\Start = 4 and remove MRxSmb10 from LanmanWorkstation DependOnService.'
+
+    $hp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\NetworkProvider\HardenedPaths'
+    $hpOk = $true; $hpAct = @()
+    foreach ($share in @('\\*\NETLOGON', '\\*\SYSVOL')) {
+        $v = Get-RegValue $hp $share
+        $hpAct += ('{0}={1}' -f $share, $(if ($v) { $v } else { 'not set' }))
+        if ("$v" -notmatch '(?i)RequireMutualAuthentication\s*=\s*1' -or "$v" -notmatch '(?i)RequireIntegrity\s*=\s*1') { $hpOk = $false }
+    }
+    Add-Control -Id '7.13' -Title 'Hardened UNC Paths for NETLOGON and SYSVOL' -Status $(if ($hpOk) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'MEDIUM' `
+        -Expected 'RequireMutualAuthentication=1, RequireIntegrity=1' -Actual ($hpAct -join '; ') `
+        -Remediation 'Administrative Templates > Network > Network Provider > Hardened UNC Paths: add \\*\NETLOGON and \\*\SYSVOL with RequireMutualAuthentication=1, RequireIntegrity=1.'
+
+    # ------------------------------------------------------------
+    Write-SubBanner '8. System & Logon Hardening'
+    # ------------------------------------------------------------
+    $wdDef = if ($osIs81Plus) { 0 } else { 1 }
+    $EXP_HKLM = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'
+    $EXP_POL  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+    $SYS_POL  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
+    $sysRows = @(
+        @('8.1',  'L1', 'CRITICAL', 'WDigest Authentication disabled (no cleartext credentials in LSASS)', 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest', 'UseLogonCredential', 'eq', 0, $wdDef),
+        @('8.2',  'L1', 'HIGH',     'Configure LSASS to run as a protected process (RunAsPPL)', $LSA, 'RunAsPPL', 'in', @(1, 2), $null),
+        @('8.3',  'L2', 'MEDIUM',   'Credential Guard enabled (LsaCfgFlags)', "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard|$LSA", 'LsaCfgFlags', 'in', @(1, 2), $null),
+        @('8.4',  'L1', 'MEDIUM',   'Enable Structured Exception Handling Overwrite Protection (SEHOP)', "$SM\kernel", 'DisableExceptionChainValidation', 'eq', 0, $null),
+        @('8.5',  'L1', 'MEDIUM',   'MSS: SafeDllSearchMode enabled', $SM, 'SafeDllSearchMode', 'eq', 1, 1),
+        @('8.6',  'L1', 'MEDIUM',   'Boot-Start Driver Initialization Policy (ELAM: good, unknown and bad-but-critical)', 'HKLM:\SYSTEM\CurrentControlSet\Policies\EarlyLaunch', 'DriverLoadPolicy', 'in', @(1, 3, 8), 3),
+        @('8.7',  'L1', 'HIGH',     'Turn off AutoPlay: All drives', $EXP_HKLM, 'NoDriveTypeAutoRun', 'eq', 255, $null),
+        @('8.8',  'L1', 'HIGH',     'Set the default behavior for AutoRun: Do not execute any autorun commands', $EXP_HKLM, 'NoAutorun', 'eq', 1, $null),
+        @('8.9',  'L1', 'MEDIUM',   'Disallow AutoPlay for non-volume devices', $EXP_POL, 'NoAutoplayfornonVolume', 'eq', 1, $null),
+        @('8.10', 'L1', 'MEDIUM',   'Turn off Data Execution Prevention for Explorer: Disabled', $EXP_POL, 'NoDataExecutionPrevention', 'eq', 0, 0),
+        @('8.11', 'L1', 'LOW',      'Turn off heap termination on corruption: Disabled', $EXP_POL, 'NoHeapTerminationOnCorruption', 'eq', 0, 0),
+        @('8.12', 'L1', 'MEDIUM',   'Turn off shell protocol protected mode: Disabled', $EXP_HKLM, 'PreXPSP2ShellProtocolBehavior', 'eq', 0, 0),
+        @('8.13', 'L1', 'CRITICAL', 'Always install with elevated privileges: Disabled', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer', 'AlwaysInstallElevated', 'eq', 0, 0),
+        @('8.14', 'L1', 'MEDIUM',   'Allow user control over installs: Disabled', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer', 'EnableUserControl', 'eq', 0, 0),
+        @('8.15', 'L1', 'MEDIUM',   'Enumerate administrator accounts on elevation: Disabled', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI', 'EnumerateAdministrators', 'eq', 0, $null),
+        @('8.16', 'L1', 'LOW',      'Do not display the password reveal button', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredUI', 'DisablePasswordReveal', 'eq', 1, $null),
+        @('8.17', 'L1', 'MEDIUM',   'Do not display network selection UI (lock-screen escape route)', $SYS_POL, 'DontDisplayNetworkSelectionUI', 'eq', 1, $null),
+        @('8.18', 'L1', 'MEDIUM',   'Enumerate local users on domain-joined computers: Disabled', $SYS_POL, 'EnumerateLocalUsers', 'eq', 0, 0),
+        @('8.19', 'L1', 'LOW',      'Turn off app notifications on the lock screen', $SYS_POL, 'DisableLockScreenAppNotifications', 'eq', 1, $null),
+        @('8.20', 'L1', 'LOW',      'Block user from showing account details on sign-in', $SYS_POL, 'BlockUserFromShowingAccountDetailsOnSignin', 'eq', 1, $null),
+        @('8.21', 'L1', 'LOW',      'Turn on convenience PIN sign-in: Disabled', $SYS_POL, 'AllowDomainPINLogon', 'eq', 0, $null),
+        @('8.22', 'L1', 'LOW',      'Sign-in and lock last interactive user automatically after a restart: Disabled', $SYSP, 'DisableAutomaticRestartSignOn', 'eq', 1, $null),
+        @('8.23', 'L1', 'HIGH',     'Limits print driver installation to Administrators (PrintNightmare)', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers\PointAndPrint', 'RestrictDriverInstallationToAdministrators', 'eq', 1, $null),
+        @('8.24', 'L1', 'MEDIUM',   'Allow Print Spooler to accept client connections: Disabled', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers', 'RegisterSpoolerRemoteRpcEndPoint', 'eq', 2, $null),
+        @('8.25', 'L1', 'LOW',      'Allow Diagnostic Data: Off / required only', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', 'AllowTelemetry', 'le', 1, $null),
+        @('8.26', 'L1', 'LOW',      'Turn off Microsoft consumer experiences', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent', 'DisableWindowsConsumerFeatures', 'eq', 1, $null),
+        @('8.27', 'L1', 'MEDIUM',   'Remote host allows delegation of non-exportable credentials', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation', 'AllowProtectedCreds', 'eq', 1, $null),
+        @('8.28', 'L1', 'MEDIUM',   'MSS: WarningLevel - security event log warning threshold (%)', 'HKLM:\SYSTEM\CurrentControlSet\Services\Eventlog\Security', 'WarningLevel', 'le', 90, $null)
+    )
+    foreach ($r in $sysRows) { Invoke-RegControl $r }
+
+    # DEP - read from WMI rather than parsing bcdedit output (localised, admin-only).
+    $depMap = @{ 0 = 'AlwaysOff'; 1 = 'AlwaysOn'; 2 = 'OptIn'; 3 = 'OptOut' }
+    $dep = $os.DataExecutionPrevention_SupportPolicy
+    $depOk = ($dep -eq 1 -or $dep -eq 3)
+    Add-Control -Id '8.29' -Title 'Data Execution Prevention system policy is AlwaysOn or OptOut' -Status $(if ($null -eq $dep) { 'ERROR' } elseif ($depOk) { 'PASS' } else { 'FAIL' }) `
+        -Level 'L1' -Severity 'MEDIUM' -Expected 'AlwaysOn (1) or OptOut (3)' -Actual $(if ($null -eq $dep) { 'unavailable' } else { '{0} ({1})' -f $depMap[[int]$dep], $dep }) `
+        -Remediation 'bcdedit /set {current} nx AlwaysOn   (OptOut where a legacy component is incompatible). Requires reboot.'
+
+    $logSizes = @(@('8.30', 'Application', 32768), @('8.31', 'Security', 196608), @('8.32', 'System', 32768))
+    foreach ($e in $logSizes) {
+        $kb = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\EventLog\$($e[1])" 'MaxSize'
+        $src = 'policy'
+        if ($null -eq $kb) {
+            $b = Get-RegValue "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\$($e[1])" 'MaxSize'
+            if ($null -ne $b) {
+                # REG_DWORD arrives as Int32: sizes above 2 GB read negative.
+                $d = [double]$b
+                if ($d -lt 0) { $d += 4294967296 }
+                $kb = [Math]::Floor($d / 1024); $src = 'local'
+            }
+        }
+        $ok = ($null -ne $kb -and [double]$kb -ge $e[2])
+        Add-Control -Id $e[0] -Title "$($e[1]) event log: Maximum log size (KB)" -Status $(if ($ok) { 'PASS' } else { 'FAIL' }) -Level 'L1' `
+            -Severity $(if ($e[1] -eq 'Security') { 'MEDIUM' } else { 'LOW' }) -Expected ">= $($e[2]) KB" `
+            -Actual $(if ($null -eq $kb) { 'Not configured' } else { "$kb KB ($src)" }) `
+            -Remediation "Administrative Templates > Windows Components > Event Log Service > $($e[1]) > Specify the maximum log file size (KB): $($e[2])."
+    }
+
+    # ------------------------------------------------------------
+    Write-SubBanner '9. Windows Components'
+    # ------------------------------------------------------------
+    $TS    = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+    $RDPTCP = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+    $WRMC  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Client'
+    $WRMS  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service'
+    $PSP   = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell'
+    $comp = @(
+        @('9.1',  'L1', 'MEDIUM', 'Remote Assistance: Configure Offer Remote Assistance - Disabled', $TS, 'fAllowUnsolicited', 'eq', 0, 0),
+        @('9.2',  'L1', 'MEDIUM', 'Remote Assistance: Configure Solicited Remote Assistance - Disabled', "$TS|HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance", 'fAllowToGetHelp', 'eq', 0, $null),
+        @('9.3',  'L1', 'LOW',    'RDP: Do not allow passwords to be saved', $TS, 'DisablePasswordSaving', 'eq', 1, $null),
+        @('9.4',  'L1', 'MEDIUM', 'RDP: Do not allow drive redirection', $TS, 'fDisableCdm', 'eq', 1, $null),
+        @('9.5',  'L1', 'MEDIUM', 'RDP: Always prompt for password upon connection', "$TS|$RDPTCP", 'fPromptForPassword', 'eq', 1, $null),
+        @('9.6',  'L1', 'MEDIUM', 'RDP: Require secure RPC communication', $TS, 'fEncryptRPCTraffic', 'eq', 1, $null),
+        @('9.7',  'L1', 'MEDIUM', 'RDP: Require use of specific security layer - SSL/TLS', "$TS|$RDPTCP", 'SecurityLayer', 'eq', 2, $null),
+        @('9.8',  'L1', 'HIGH',   'RDP: Require Network Level Authentication', "$TS|$RDPTCP", 'UserAuthentication', 'eq', 1, $null),
+        @('9.9',  'L1', 'MEDIUM', 'RDP: Set client connection encryption level - High', "$TS|$RDPTCP", 'MinEncryptionLevel', 'eq', 3, $null),
+        @('9.10', 'L1', 'HIGH',   'WinRM Client: Allow Basic authentication - Disabled', $WRMC, 'AllowBasic', 'eq', 0, 1),
+        @('9.11', 'L1', 'HIGH',   'WinRM Client: Allow unencrypted traffic - Disabled', $WRMC, 'AllowUnencryptedTraffic', 'eq', 0, 0),
+        @('9.12', 'L1', 'MEDIUM', 'WinRM Client: Disallow Digest authentication', $WRMC, 'AllowDigest', 'eq', 0, 1),
+        @('9.13', 'L1', 'HIGH',   'WinRM Service: Allow Basic authentication - Disabled', $WRMS, 'AllowBasic', 'eq', 0, 0),
+        @('9.14', 'L1', 'HIGH',   'WinRM Service: Allow unencrypted traffic - Disabled', $WRMS, 'AllowUnencryptedTraffic', 'eq', 0, 0),
+        @('9.15', 'L1', 'LOW',    'WinRM Service: Disallow WinRM from storing RunAs credentials', $WRMS, 'DisableRunAs', 'eq', 1, $null),
+        @('9.16', 'L2', 'MEDIUM', 'Windows Remote Shell: Allow Remote Shell Access - Disabled', "$WRMS\WinRS", 'AllowRemoteShellAccess', 'eq', 0, $null),
+        @('9.17', 'L1', 'MEDIUM', 'PowerShell: Turn on Script Block Logging', "$PSP\ScriptBlockLogging", 'EnableScriptBlockLogging', 'eq', 1, $null),
+        @('9.18', 'L2', 'LOW',    'PowerShell: Turn on PowerShell Transcription', "$PSP\Transcription", 'EnableTranscripting', 'eq', 1, $null)
+    )
+    foreach ($r in $comp) { Invoke-RegControl $r }
+
+    # Defender - ATMs commonly run whitelisting instead of AV, so these are
+    # NA (not FAIL) when the Defender service is not running at all.
+    $wd = $svcs['windefend']
+    $wdActive = ($null -ne $wd -and "$($wd.State)" -eq 'Running')
+    $DEF = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'
+    $defRows = @(
+        @('9.19', 'L1', 'HIGH',   'Defender: Turn off Microsoft Defender Antivirus - Disabled', $DEF, 'DisableAntiSpyware', 'eq', 0, 0),
+        @('9.20', 'L1', 'HIGH',   'Defender: Real-time protection enabled', "$DEF\Real-Time Protection", 'DisableRealtimeMonitoring', 'eq', 0, 0),
+        @('9.21', 'L1', 'MEDIUM', 'Defender: Behavior monitoring enabled', "$DEF\Real-Time Protection", 'DisableBehaviorMonitoring', 'eq', 0, 0),
+        @('9.22', 'L1', 'MEDIUM', 'Defender: Scan all downloaded files and attachments', "$DEF\Real-Time Protection", 'DisableIOAVProtection', 'eq', 0, 0),
+        @('9.23', 'L1', 'MEDIUM', 'Defender: Script scanning enabled', "$DEF\Real-Time Protection", 'DisableScriptScanning', 'eq', 0, 0),
+        @('9.24', 'L1', 'HIGH',   'Defender: Scan removable drives', "$DEF\Scan", 'DisableRemovableDriveScanning', 'eq', 0, $null),
+        @('9.25', 'L1', 'LOW',    'Defender: Detection for potentially unwanted applications - Block', $DEF, 'PUAProtection', 'eq', 1, $null),
+        @('9.26', 'L2', 'LOW',    'Defender: Join Microsoft MAPS (cloud protection)', "$DEF\Spynet", 'SpynetReporting', 'in', @(1, 2), $null)
+    )
+    if ($wdActive) {
+        foreach ($r in $defRows) { Invoke-RegControl $r }
+        try {
+            $mp = Get-MpComputerStatus -ErrorAction Stop
+            $age = [int]$mp.AntivirusSignatureAge
+            Add-Control -Id '9.27' -Title 'Defender: Antivirus signatures are current' -Status $(if ($age -le 7) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'MEDIUM' `
+                -Expected '<= 7 days old' -Actual "$age day(s) old (engine $($mp.AMEngineVersion))" -Remediation 'Update-MpSignature, and confirm the signature distribution path reaches this host.'
+        } catch {
+            Add-Control -Id '9.27' -Title 'Defender: Antivirus signatures are current' -Status 'ERROR' -Level 'L1' -Severity 'MEDIUM' `
+                -Expected '<= 7 days old' -Actual 'Get-MpComputerStatus unavailable' -Remediation 'Verify the signature age manually in Windows Security.'
+        }
+    } else {
+        $why = if ($null -eq $wd) { 'WinDefend not installed' } else { "WinDefend $($wd.State)/$($wd.StartMode)" }
+        foreach ($r in $defRows) {
+            Add-Control -Id $r[0] -Title $r[3] -Status 'NA' -Level $r[1] -Severity $r[2] -Expected (Format-CtlExpect $r[6] $r[7]) `
+                -Actual "$why - third-party AV / application control expected (see $(if ($WindowsOnly) { '10.20' } else { '11.1' }))" -Remediation 'Not applicable while another anti-malware or whitelisting product is the primary control.'
+        }
+        Add-Control -Id '9.27' -Title 'Defender: Antivirus signatures are current' -Status 'NA' -Level 'L1' -Severity 'MEDIUM' -Expected '<= 7 days old' -Actual $why -Remediation 'Not applicable.'
+    }
+
+    $wuServer = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'WUServer'
+    $noAu = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAutoUpdate'
+    $wuOk = ($wuServer -or $noAu -ne 1)
+    Add-Control -Id '9.28' -Title 'Windows Update is centrally managed (WSUS / vendor) or Automatic Updates is enabled' -Status $(if ($wuOk) { 'PASS' } else { 'FAIL' }) `
+        -Level 'L1' -Severity 'MEDIUM' -Expected 'WUServer configured, or NoAutoUpdate != 1' `
+        -Actual ('WUServer={0}; NoAutoUpdate={1}' -f $(if ($wuServer) { $wuServer } else { 'not set' }), $(if ($null -eq $noAu) { 'not set' } else { $noAu })) `
+        -Remediation $(if ($WindowsOnly) { 'Point the host at WSUS / Intune / your patch-management channel, or enable Automatic Updates.' } else { 'Point the terminal at the vendor-validated patch channel (WSUS / ATM management suite). ATMs should not take unvalidated Microsoft updates directly, but must not be left unpatched either.' })
+
+    # ------------------------------------------------------------
+    Write-SubBanner '10. Endpoint Hardening'
+    # ------------------------------------------------------------
+    # Generic Windows controls that sit outside the usual policy baselines but matter on any
+    # host: lifecycle, patching, encryption, boot integrity and the well-known
+    # local privilege-escalation primitives. Runs in both modes.
+
+    $sysDrive = $env:SystemDrive
+
+    # 10.1 OS lifecycle - end of servicing per edition family; verify ESU cover.
+    $build = if ($osVer) { $osVer.Build } else { 0 }
+    $cap = "$($os.Caption)"
+    $isLtsc = $cap -match '(?i)LTSC|LTSB'
+    $isIot = $cap -match '(?i)IoT|Embedded'
+    $eos = $null
+    if ($osMajor -lt 10) { $eos = [datetime]'2023-01-10' }
+    elseif ($build -lt 22000) {
+        $tbl = @{ 10240 = '2025-10-14'; 14393 = '2026-10-13'; 17763 = '2029-01-09'; 19044 = $(if ($isIot) { '2032-01-13' } else { '2027-01-12' }) }
+        if ($isLtsc -and $tbl.ContainsKey($build)) { $eos = [datetime]$tbl[$build] }
+        else { $eos = [datetime]'2025-10-14' }   # Windows 10 general-availability channel (22H2)
+    } else {
+        $tbl = @{ 22000 = '2024-10-08'; 22621 = '2025-10-14'; 22631 = '2026-11-10'; 26100 = $(if ($isLtsc) { $(if ($isIot) { '2034-10-10' } else { '2029-10-09' }) } else { '2027-10-12' }); 26200 = '2028-10-10' }
+        if ($tbl.ContainsKey($build)) { $eos = [datetime]$tbl[$build] }
+    }
+    if ($eos) {
+        Add-Control -Id '10.1' -Title 'Operating system is within its vendor support lifecycle' -Status $(if ($eos -gt (Get-Date)) { 'PASS' } else { 'FAIL' }) `
+            -Level 'L1' -Severity 'CRITICAL' -Expected 'Supported build (or covered by an Extended Security Update contract)' `
+            -Actual ('{0} build {1} - end of servicing {2:yyyy-MM-dd}' -f $cap, $build, $eos) `
+            -Remediation 'Move to a supported Windows 10/11 build (IoT Enterprise LTSC for fixed-function devices), or document active ESU coverage.' `
+            -Rationale 'An unsupported OS receives no security fixes: every new Windows LPE or RCE stays exploitable on this host for good.'
+    } else {
+        Add-Control -Id '10.1' -Title 'Operating system is within its vendor support lifecycle' -Status 'MANUAL' -Level 'L1' -Severity 'CRITICAL' `
+            -Expected 'Supported build' -Actual "$cap build $build (not in the lifecycle table)" -Remediation 'Verify against the Microsoft lifecycle page and the vendor support matrix.'
+    }
+
+    # 10.2 Patch currency
+    $lastPatch = $null
+    foreach ($q in @(Get-Wmi 'Win32_QuickFixEngineering')) {
+        $d = $null
+        if ($q.InstalledOn -is [datetime]) { $d = $q.InstalledOn }
+        elseif ("$($q.InstalledOn)") {
+            $tmpD = [datetime]::MinValue
+            if ([datetime]::TryParse("$($q.InstalledOn)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$tmpD)) { $d = $tmpD }
+        }
+        if ($d -and (-not $lastPatch -or $d -gt $lastPatch)) { $lastPatch = $d }
+    }
+    if ($lastPatch) {
+        $ageDays = [int]((Get-Date) - $lastPatch).TotalDays
+        Add-Control -Id '10.2' -Title 'Security updates applied within the last 90 days' -Status $(if ($ageDays -le 90) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'HIGH' `
+            -Expected 'Most recent hotfix <= 90 days old' -Actual ('Last hotfix installed {0:yyyy-MM-dd} ({1} days ago)' -f $lastPatch, $ageDays) `
+            -Remediation 'Apply the current (vendor-validated) cumulative update and review the patch pipeline for this estate.'
+    } else {
+        Add-Control -Id '10.2' -Title 'Security updates applied within the last 90 days' -Status 'MANUAL' -Level 'L1' -Severity 'HIGH' `
+            -Expected 'Most recent hotfix <= 90 days old' -Actual 'No dated hotfix records' -Remediation 'Check the patch history manually (Get-HotFix / WSUS / management console).'
+    }
+
+    # 10.3 - 10.6 Disk encryption and boot integrity
+    $bl = Get-WmiNs 'root\cimv2\security\microsoftvolumeencryption' 'Win32_EncryptableVolume' ("DriveLetter='{0}'" -f $sysDrive)
+    $blSev = if ($WindowsOnly) { 'HIGH' } else { 'CRITICAL' }
+    $blWhy = 'Without full-disk encryption, anyone with physical access boots external media or removes the disk, reads all data, dumps the SAM and implants persistence offline.'
+    if (-not $WindowsOnly) { $blWhy += ' On an ATM the top box often opens with a common key, and the offline route also reaches the journals and the XFS service providers.' }
+    if ($bl) {
+        $ps = [int]$bl.ProtectionStatus
+        Add-Control -Id '10.3' -Title "System volume ($sysDrive) is encrypted with BitLocker and protection is on" -Status $(if ($ps -eq 1) { 'PASS' } else { 'FAIL' }) `
+            -Level 'L1' -Severity $blSev -Expected 'ProtectionStatus = 1 (On)' -Actual $(switch ($ps) { 1 { 'On' } 0 { 'Off (unencrypted or suspended)' } default { "Unknown ($ps)" } }) `
+            -Remediation 'Enable BitLocker with a TPM (+PIN where operationally possible) protector on the system volume and confirm protectors are not suspended.' -Rationale $blWhy
+    } else {
+        Add-Control -Id '10.3' -Title "System volume ($sysDrive) is encrypted (BitLocker or third-party FDE)" -Status $(if ($script:IsAdmin) { 'WARN' } else { 'ERROR' }) -Level 'L1' -Severity $blSev `
+            -Expected 'Full-disk encryption active' -Actual $(if ($script:IsAdmin) { 'BitLocker WMI provider unavailable - verify third-party FDE manually' } else { 'BitLocker status needs elevation' }) `
+            -Remediation 'Confirm the disk-encryption product in use and that the system volume is encrypted.' -Rationale $blWhy
+    }
+    $tpm = Get-WmiNs 'root\cimv2\security\microsofttpm' 'Win32_Tpm'
+    if ($tpm) {
+        $tpmOk = ($tpm.IsEnabled_InitialValue -and $tpm.IsActivated_InitialValue)
+        Add-Control -Id '10.4' -Title 'TPM is present, enabled and activated' -Status $(if ($tpmOk) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'MEDIUM' `
+            -Expected 'Enabled and Activated' -Actual ('Enabled={0}; Activated={1}; Spec={2}' -f $tpm.IsEnabled_InitialValue, $tpm.IsActivated_InitialValue, $tpm.SpecVersion) `
+            -Remediation 'Enable and activate the TPM in firmware so encryption keys are sealed to the measured boot chain.'
+    } else {
+        Add-Control -Id '10.4' -Title 'TPM is present, enabled and activated' -Status $(if ($script:IsAdmin) { 'FAIL' } else { 'ERROR' }) -Level 'L1' -Severity 'MEDIUM' `
+            -Expected 'Enabled and Activated' -Actual $(if ($script:IsAdmin) { 'No TPM visible to Windows (absent or disabled in firmware)' } else { 'TPM status needs elevation' }) `
+            -Remediation 'Enable the TPM in firmware, or plan hardware with TPM 2.0.'
+    }
+    $sb = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' 'UEFISecureBootEnabled'
+    Add-Control -Id '10.5' -Title 'UEFI Secure Boot is enabled' -Status $(if ($sb -eq 1) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'HIGH' `
+        -Expected '1 (Enabled)' -Actual $(if ($null -eq $sb) { 'Not present (legacy BIOS boot)' } else { "$sb" }) `
+        -Remediation 'Switch firmware to UEFI mode with Secure Boot enabled; it blocks bootkits and unsigned boot media.'
+    Invoke-RegControl @('10.6', 'L1', 'MEDIUM', 'Kernel DMA Protection: block external devices incompatible with DMA remapping', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Kernel DMA Protection', 'DeviceEnumerationPolicy', 'eq', 0, $null) `
+        -Rationale 'Thunderbolt / PCIe DMA attacks read memory or patch the kernel of a locked machine with brief physical access.'
+
+    # 10.7 - 10.9 Credentials and logon-screen backdoors
+    $aal = Get-RegValue $WL 'AutoAdminLogon'
+    $dpw = Get-RegValue $WL 'DefaultPassword'
+    $aalUser = Get-RegValue $WL 'DefaultUserName'
+    $aalOk = ($null -eq $dpw -or "$dpw" -eq '')
+    Add-Control -Id '10.7' -Title 'Auto-logon password is not stored in cleartext in the registry' -Status $(if ($aalOk) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'CRITICAL' `
+        -Expected 'Winlogon DefaultPassword absent (LSA-secret auto-logon instead)' `
+        -Actual ('AutoAdminLogon={0}; DefaultUserName={1}; DefaultPassword={2}' -f (Format-Nz $aal), (Format-Nz $aalUser), $(if ($aalOk) { 'absent' } else { 'PRESENT ' + (Show-Secret "$dpw") })) `
+        -Remediation 'Delete Winlogon\DefaultPassword, rotate the password, and configure auto-logon with the LSA-secret method (Sysinternals Autologon or the vendor tool).' `
+        -Rationale 'Any process that can read HKLM recovers the account password in plaintext.'
+    $nopw = @()
+    foreach ($u in @(Get-Wmi 'Win32_UserAccount' 'LocalAccount=True')) {
+        if (-not $u.Disabled -and $u.PasswordRequired -eq $false) { $nopw += $u.Name }
+    }
+    Add-Control -Id '10.8' -Title 'No enabled local account is exempt from the password requirement' -Status $(if ($nopw.Count -eq 0) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'MEDIUM' `
+        -Expected 'None' -Actual $(if ($nopw.Count) { 'PASSWD_NOTREQD: ' + ($nopw -join ', ') } else { 'None' }) `
+        -Remediation 'net user <name> /passwordreq:yes, set a strong password, or disable the account.' `
+        -Rationale 'The flag lets the password be set blank whatever the length policy says. Windows setup (OOBE) sets it on the first account it creates.'
+    $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+    $accBad = @()
+    foreach ($a in @('sethc.exe', 'utilman.exe', 'osk.exe', 'Magnify.exe', 'Narrator.exe', 'DisplaySwitch.exe', 'AtBroker.exe')) {
+        $dbg = Get-RegValue "$ifeo\$a" 'Debugger'
+        if ($dbg) { $accBad += "$a IFEO Debugger=$dbg" }
+        $fp = Join-Path $env:SystemRoot "System32\$a"
+        if (Test-Path $fp) {
+            try {
+                $orig = "$((Get-Item $fp -ErrorAction Stop).VersionInfo.OriginalFilename)"
+                if ($orig -match '(?i)^(cmd|powershell|pwsh|explorer|taskmgr|regedit|mmc)\.exe') { $accBad += "$a is a renamed $orig" }
+            } catch { }
+        }
+    }
+    Add-Control -Id '10.9' -Title 'Accessibility binaries are not hijacked (sticky-keys / utilman backdoor)' -Status $(if ($accBad.Count -eq 0) { 'PASS' } else { 'FAIL' }) `
+        -Level 'L1' -Severity 'CRITICAL' -Expected 'No IFEO Debugger and genuine binaries' -Actual $(if ($accBad.Count) { $accBad -join '; ' } else { 'Clean (7 binaries checked)' }) `
+        -Remediation 'Remove the IFEO Debugger values, restore the binaries (sfc /scannow) and investigate how they were changed.' `
+        -Rationale 'Shift x5 or Win+U at the logon screen then gives a SYSTEM shell to anyone at the console.'
+
+    # 10.10 - 10.11 Plug-in and remote-access surface
+    $coi = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Installer' 'DisableCoInstallers'
+    Add-Control -Id '10.10' -Title 'Device co-installers are disabled (no vendor installer runs as SYSTEM on plug-in)' -Status $(if ($coi -eq 1) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'MEDIUM' `
+        -Expected '1' -Actual (Format-Nz $coi) -Remediation 'Set HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Installer\DisableCoInstallers = 1.' `
+        -Rationale 'Plugging in a device whose driver ships a co-installer (the 2021 Razer Synapse case) launches its installer as SYSTEM: a one-device local privilege escalation.'
+    $raPattern = '(?i)^(RServer3|r_server|TeamViewer|tvnserver|uvnc_service|winvnc|vncserver|AnyDesk|LogMeIn|LMIGuardianSvc|ScreenConnect|DWMRCS|Splashtop|SplashtopRemoteService|UltraViewService|RustDesk|Kaseya|AteraAgent)'
+    $ra = @()
+    foreach ($s in $svcs.Values) {
+        if ("$($s.Name)" -match $raPattern -or "$($s.DisplayName)" -match '(?i)TeamViewer|VNC|AnyDesk|LogMeIn|ScreenConnect|Radmin|Splashtop|RustDesk|Dameware') {
+            $ra += ('{0} [{1}/{2}]' -f $s.Name, $s.StartMode, $s.State)
+        }
+    }
+    $raActive = @($ra | Where-Object { $_ -notmatch '\[Disabled/' })
+    Add-Control -Id '10.11' -Title 'No unmanaged third-party remote-access agent is installed' -Status $(if ($ra.Count -eq 0) { 'PASS' } elseif ($raActive.Count -eq 0) { 'WARN' } else { 'FAIL' }) `
+        -Level 'L1' -Severity 'HIGH' -Expected 'None, or only the documented MFA-protected support agent' -Actual $(if ($ra.Count) { $ra -join '; ' } else { 'None found' }) `
+        -Remediation 'Remove remote-access tools outside the approved support model; restrict the approved one to the management network with MFA.' `
+        -Rationale 'Remote-access agents with shared or weak credentials are a standard initial-access route.'
+
+    # 10.12 - 10.16 Script engines, legacy protocols, time
+    $ps2Gac = Test-Path (Join-Path $env:SystemRoot 'assembly\GAC_MSIL\System.Management.Automation\1.0.0.0__31bf3856ad364e35\System.Management.Automation.dll')
+    $clr2 = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v2.0.50727' 'Install'
+    $ps2Live = ($ps2Gac -and $clr2 -eq 1)
+    Add-Control -Id '10.12' -Title 'PowerShell 2.0 engine is removed (no logging-bypass downgrade)' -Status $(if (-not $ps2Live) { 'PASS' } elseif ($osMajor -lt 10) { 'WARN' } else { 'FAIL' }) `
+        -Level 'L1' -Severity 'MEDIUM' -Expected 'v2 engine or CLR 2.0 not present' -Actual ('PSv2 assembly in GAC={0}; CLR 2.0 installed={1}' -f $ps2Gac, $(if ($clr2 -eq 1) { 'yes' } else { 'no' })) `
+        -Remediation 'Disable-WindowsOptionalFeature -Online -FeatureName MicrosoftWindowsPowerShellV2Root  (Windows 7: v2 is the only engine - upgrade WMF).' `
+        -Rationale 'powershell -Version 2 bypasses script-block logging and AMSI.'
+    Invoke-RegControl @('10.13', 'L2', 'LOW', 'PowerShell module logging is enabled', "$PSP\ModuleLogging", 'EnableModuleLogging', 'eq', 1, $null)
+    Invoke-RegControl @('10.14', 'L2', 'MEDIUM', 'Windows Script Host is disabled', 'HKLM:\SOFTWARE\Microsoft\Windows Script Host\Settings', 'Enabled', 'eq', 0, $null) `
+        -Rationale 'wscript/cscript are common dropper and application-control-bypass interpreters.'
+    $nbKeys = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces' -ErrorAction SilentlyContinue)
+    $nbBad = @()
+    foreach ($k in $nbKeys) { if ((Get-RegValue $k.PSPath 'NetbiosOptions') -ne 2) { $nbBad += $k.PSChildName } }
+    Add-Control -Id '10.15' -Title 'NetBIOS over TCP/IP is disabled on all adapters' -Status $(if ($nbKeys.Count -and $nbBad.Count -eq 0) { 'PASS' } elseif (-not $nbKeys.Count) { 'MANUAL' } else { 'FAIL' }) `
+        -Level 'L2' -Severity 'MEDIUM' -Expected 'NetbiosOptions = 2 on every interface' -Actual ('{0} of {1} interfaces not disabled' -f $nbBad.Count, $nbKeys.Count) `
+        -Remediation 'Set NetbiosOptions = 2 under each NetBT\Parameters\Interfaces\Tcpip_{GUID} key (or DHCP option 001).' `
+        -Rationale 'NBT-NS is the other half of LLMNR/NBT-NS poisoning (Responder) that harvests NetNTLM hashes.'
+    $ntpType = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' 'Type'
+    $w32 = $svcs['w32time']
+    $ntpOk = ($ntpType -and "$ntpType" -ne 'NoSync' -and $w32 -and "$($w32.StartMode)" -ne 'Disabled')
+    Add-Control -Id '10.16' -Title 'Time synchronisation is configured (log and evidence integrity)' -Status $(if ($ntpOk) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'LOW' `
+        -Expected 'W32Time enabled and Type != NoSync' -Actual ('Type={0}; W32Time={1}' -f (Format-Nz $ntpType), $(if ($w32) { "$($w32.StartMode)/$($w32.State)" } else { 'absent' })) `
+        -Remediation 'Configure W32Time against the internal NTP source so log timestamps are defensible.'
+
+    # 10.17 - 10.19 Local privilege-escalation primitives
+    $unq = @(); $wsb = @()
+    foreach ($s in $svcs.Values) {
+        $pn = "$($s.PathName)".Trim()
+        if (-not $pn) { continue }
+        if ($pn.StartsWith('"')) {
+            $q2 = $pn.IndexOf('"', 1)
+            $exe = if ($q2 -gt 1) { $pn.Substring(1, $q2 - 1) } else { $pn.Trim('"') }
+        } else {
+            $i = $pn.ToLower().IndexOf('.exe')
+            $exe = if ($i -ge 0) { $pn.Substring(0, $i + 4) } else { ($pn -split ' ')[0] }
+            if ($exe -match ' ') { $unq += ('{0}: {1}' -f $s.Name, $exe) }
+        }
+        $exe = [Environment]::ExpandEnvironmentVariables($exe)
+        if ($exe -match '^\\\?\?\\') { $exe = $exe.Substring(4) }
+        if ($exe -match '^(?i)\\SystemRoot\\') { $exe = Join-Path $env:SystemRoot $exe.Substring(12) }
+        if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            $weak = @(Get-WeakAcl $exe)
+            if ($weak.Count) { $wsb += ('{0} ({1}): {2}' -f $s.Name, $exe, ($weak -join ', ')) }
+        }
+    }
+    foreach ($x in $unq) { Write-Log "    unquoted service path: $x" 'VERBOSE' }
+    foreach ($x in $wsb) { Write-Log "    writable service binary: $x" 'VERBOSE' }
+    Add-Control -Id '10.17' -Title 'No unquoted service paths containing spaces' -Status $(if ($unq.Count -eq 0) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'HIGH' `
+        -Expected 'None' -Actual $(if ($unq.Count) { Format-Short $unq } else { 'None' }) `
+        -Remediation 'Quote the ImagePath of each listed service (HKLM\SYSTEM\CurrentControlSet\Services\<name>\ImagePath).' `
+        -Rationale 'If any parent folder of the path is writable, a planted binary runs as the service account on the next start.'
+    Add-Control -Id '10.18' -Title 'Service binaries are not writable by non-administrative principals' -Status $(if ($wsb.Count -eq 0) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'CRITICAL' `
+        -Expected 'None writable' -Actual $(if ($wsb.Count) { Format-Short $wsb } else { "None ($($svcs.Count) services checked)" }) `
+        -Remediation 'Remove write, modify and full-control ACEs for Users, Authenticated Users and Everyone on the listed binaries.' `
+        -Rationale 'Overwriting a service binary gives code execution as its account (usually SYSTEM) on the next start.'
+    $wp = @()
+    foreach ($d in ("$([Environment]::GetEnvironmentVariable('Path', 'Machine'))" -split ';')) {
+        $d = [Environment]::ExpandEnvironmentVariables($d.Trim())
+        if (-not $d -or -not (Test-Path -LiteralPath $d -PathType Container)) { continue }
+        $weak = @(Get-WeakAcl $d)
+        if ($weak.Count) { $wp += ('{0}: {1}' -f $d, ($weak -join ', ')) }
+    }
+    foreach ($x in $wp) { Write-Log "    writable PATH directory: $x" 'VERBOSE' }
+    Add-Control -Id '10.19' -Title 'No directory on the system PATH is writable by non-administrative principals' -Status $(if ($wp.Count -eq 0) { 'PASS' } else { 'FAIL' }) -Level 'L1' -Severity 'HIGH' `
+        -Expected 'None writable' -Actual $(if ($wp.Count) { Format-Short $wp } else { 'None' }) `
+        -Remediation 'Remove the writable directories from the machine PATH or restrict their ACLs to administrators.' `
+        -Rationale 'A writable PATH directory enables DLL and binary planting into processes that run as SYSTEM.'
+
+    # Application control - one evaluation, reported as 10.20 (Windows-only,
+    # defence in depth) or 11.1 (ATM, the control the platform depends on).
+    $wlState = @(); $wlEnforced = $false
+    $sc = $svcs['scsrvc']
+    if ($sc) {
+        $mode = "service $($sc.State)"
+        $sadmin = $null
+        foreach ($p in @('C:\Program Files\McAfee\Solidcore\sadmin.exe', 'C:\Program Files (x86)\McAfee\Solidcore\sadmin.exe')) { if (Test-Path $p) { $sadmin = $p; break } }
+        if ($sadmin) {
+            try {
+                $so = (& $sadmin status 2>&1) -join ' '
+                if ($so -match '(?i)observe') { $mode = 'Observe (monitor only)' }
+                elseif ($so -match '(?i)Solidcore:?\s+Enabled') { $mode = 'Enabled'; $wlEnforced = $true }
+                elseif ($so -match '(?i)disabled') { $mode = 'Disabled' }
+            } catch { }
+        } elseif ("$($sc.State)" -eq 'Running') { $mode += ' (sadmin not found - mode unverified)' }
+        $wlState += "Solidcore=$mode"
+    }
+    $alMode = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\SrpV2\Exe' 'EnforcementMode'
+    $appId = $svcs['appidsvc']
+    if ($null -ne $alMode) {
+        if ($alMode -eq 1 -and $appId -and "$($appId.State)" -eq 'Running') { $wlEnforced = $true }
+        $wlState += ('AppLocker Exe EnforcementMode={0} AppIDSvc={1}' -f $alMode, $(if ($appId) { $appId.State } else { 'absent' }))
+    }
+    # WDAC: policy files are not evidence. Windows 11 ships inbox .cip policies
+    # (vulnerable-driver blocklist, Smart App Control) under CiPolicies\Active
+    # that never restrict user-mode code. Device Guard reports what is enforced.
+    $wlNote = ''
+    $dg = @(Get-WmiNs 'root\Microsoft\Windows\DeviceGuard' 'Win32_DeviceGuard')[0]
+    $sac = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' 'VerifiedAndReputablePolicyState'
+    if ($dg -and $null -ne $dg.UsermodeCodeIntegrityPolicyEnforcementStatus) {
+        $um = [int]$dg.UsermodeCodeIntegrityPolicyEnforcementStatus
+        if ($um -eq 2 -and $sac -eq 1) { $wlState += 'Smart App Control on (reputation-based, not an allow-list)' }
+        elseif ($um -eq 2) { $wlEnforced = $true; $wlState += 'WDAC user-mode code integrity: Enforced' }
+        elseif ($um -eq 1) { $wlState += 'WDAC user-mode code integrity: Audit only' }
+        else { $wlNote = ' (WDAC user-mode code integrity: Off)' }
+    } elseif (Test-Path (Join-Path $env:SystemRoot 'System32\CodeIntegrity\SIPolicy.p7b')) {
+        $wlState += 'WDAC SIPolicy.p7b present (enforcement not reported by this OS)'
+    }
+    $wlStatus = if ($wlEnforced) { 'PASS' } elseif ($wlState.Count) { 'WARN' } else { 'FAIL' }
+    $wlActual = if ($wlState.Count) { $wlState -join '; ' } else { 'None detected' + $wlNote }
+    $wlFix = 'Deploy an application-control policy (WDAC / AppLocker / Solidcore) in enforce mode; confirm WDAC policies are not in audit mode and review updater lists for interpreters.'
+    if ($WindowsOnly) {
+        Add-Control -Id '10.20' -Title 'Application control is enforced (WDAC / AppLocker / Solidcore)' -Status $wlStatus -Level 'L2' -Severity 'MEDIUM' `
+            -Expected 'An application-control policy in enforce mode' -Actual $wlActual -Remediation $wlFix `
+            -Rationale 'Allow-listing blocks most commodity malware and post-exploitation tooling outright.'
+        Write-Log '  Windows-only mode: ATM platform (11) and physical (12) sections skipped.' 'VERBOSE'
+        return
+    }
+
+    # ------------------------------------------------------------
+    Write-SubBanner '11. ATM Platform Hardening'
+    # ------------------------------------------------------------
+    Add-Control -Id '11.1' -Title 'Application whitelisting is enforced (Solidcore / AppLocker / WDAC)' -Status $wlStatus -Level 'ATM' -Severity 'CRITICAL' `
+        -Expected 'At least one whitelisting product in enforce mode' -Actual $wlActual -Remediation $wlFix `
+        -Rationale 'Whitelisting is the control PCI ATM guidance relies on to stop cash-out malware reaching the XFS dispenser interface.'
+
+    $usbStart = Get-DriverStart 'USBSTOR'
+    $rsdAll = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices' 'Deny_All'
+    $rsdDisk = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices\{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}'
+    $rsdR = Get-RegValue $rsdDisk 'Deny_Read'; $rsdW = Get-RegValue $rsdDisk 'Deny_Write'; $rsdX = Get-RegValue $rsdDisk 'Deny_Execute'
+    $usbOk = ($usbStart -eq 4 -or $rsdAll -eq 1 -or ($rsdR -eq 1 -and $rsdW -eq 1))
+    Add-Control -Id '11.2' -Title 'USB mass storage is blocked' -Status $(if ($usbOk) { 'PASS' } elseif ($rsdX -eq 1) { 'WARN' } else { 'FAIL' }) -Level 'ATM' -Severity 'HIGH' `
+        -Expected 'USBSTOR Start=4, or Removable Storage Access Deny_All / Deny_Read+Deny_Write' `
+        -Actual ('USBSTOR Start={0}; Deny_All={1}; Disks Deny R/W/X={2}/{3}/{4}' -f (Format-Nz $usbStart), (Format-Nz $rsdAll), (Format-Nz $rsdR), (Format-Nz $rsdW), (Format-Nz $rsdX)) `
+        -Remediation 'Administrative Templates > System > Removable Storage Access > All Removable Storage classes: Deny all access (or set USBSTOR Start = 4).' `
+        -Rationale 'A USB port in the top box is the delivery path for most physical ATM malware (Ploutus, Cutlet Maker).'
+    $di = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions'
+    $denyUnspec = Get-RegValue $di 'DenyUnspecified'; $denyRem = Get-RegValue $di 'DenyRemovableDevices'
+    Add-Control -Id '11.3' -Title 'Installation of new / unlisted devices is restricted' -Status $(if ($denyUnspec -eq 1 -or $denyRem -eq 1) { 'PASS' } else { 'FAIL' }) -Level 'ATM' -Severity 'MEDIUM' `
+        -Expected 'DenyUnspecified = 1 (allow-list) or DenyRemovableDevices = 1' -Actual ('DenyUnspecified={0}; DenyRemovableDevices={1}' -f (Format-Nz $denyUnspec), (Format-Nz $denyRem)) `
+        -Remediation 'Administrative Templates > System > Device Installation > Device Installation Restrictions: allow-list the ATM hardware IDs and deny the rest.' `
+        -Rationale 'Stops a rogue USB keyboard (BadUSB / HID injection) or network adapter being enumerated in the top box.'
+    $rdp = Get-RegFirst @($TS, 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server') 'fDenyTSConnections'
+    Add-Control -Id '11.4' -Title 'Remote Desktop is disabled on the terminal' -Status $(if ($rdp -eq 1) { 'PASS' } else { 'FAIL' }) -Level 'ATM' -Severity 'HIGH' `
+        -Expected 'fDenyTSConnections = 1' -Actual (Format-Nz $rdp) `
+        -Remediation 'Disable RDP on terminals; if remote support is required, use the vendor management channel restricted to the management network.'
+    $shell = Get-RegValue $WL 'Shell'
+    $shellLauncher = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows Embedded\Shell Launcher'
+    $shellOk = ($shellLauncher -or ("$shell" -and "$shell" -notmatch '(?i)^\s*explorer(\.exe)?\s*$'))
+    Add-Control -Id '11.5' -Title 'Explorer is replaced by the ATM application as the shell' -Status $(if ($shellOk) { 'PASS' } else { 'FAIL' }) -Level 'ATM' -Severity 'HIGH' `
+        -Expected 'Winlogon Shell = ATM application, or Shell Launcher configured' -Actual ('Shell={0}; ShellLauncher={1}' -f (Format-Nz $shell), $shellLauncher) `
+        -Remediation 'Configure Shell Launcher (IoT Enterprise) or set Winlogon Shell to the ATM application for the ATM account.' `
+        -Rationale 'With Explorer as the shell every keyboard-shortcut kiosk escape (Win+R, Win+E, taskbar) is available at the fascia (see phase 11).'
+    $egress = @(); $egressOk = $true
+    foreach ($p in $fwProfiles) {
+        $v = Get-RegFirst @("HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$($p[1])", "HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\$($p[2])") 'DefaultOutboundAction'
+        if ($v -ne 1) { $egressOk = $false }
+        $egress += ('{0}={1}' -f $p[0], $(if ($v -eq 1) { 'Block' } elseif ($null -eq $v) { 'Allow (default)' } else { 'Allow' }))
+    }
+    Add-Control -Id '11.6' -Title 'Host firewall default-denies outbound traffic (egress allow-list to the ATM host only)' -Status $(if ($egressOk) { 'PASS' } else { 'FAIL' }) `
+        -Level 'ATM' -Severity 'MEDIUM' -Expected 'DefaultOutboundAction = Block on all profiles, with explicit allow rules' -Actual ($egress -join '; ') `
+        -Remediation 'Set outbound default to Block and allow only the authoriser/host, management, patching and time endpoints.' `
+        -Rationale 'Denies an implant its command-and-control channel and stops the terminal being used to pivot into the bank network.'
+
+    # Memory artefacts that can hold card track data
+    $hib = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HibernateEnabled'
+    $hibFile = Test-Path (Join-Path $sysDrive 'hiberfil.sys')
+    Add-Control -Id '11.7' -Title 'Hibernation is disabled (no RAM image on disk)' -Status $(if ($hib -eq 0 -and -not $hibFile) { 'PASS' } elseif ($hib -eq 0) { 'WARN' } else { 'FAIL' }) `
+        -Level 'ATM' -Severity 'MEDIUM' -Expected 'HibernateEnabled = 0 and no hiberfil.sys' -Actual ('HibernateEnabled={0}; hiberfil.sys present={1}' -f (Format-Nz $hib), $hibFile) `
+        -Remediation 'powercfg /hibernate off' -Rationale 'hiberfil.sys is a full memory image - track data, keys and credentials - readable offline from an unencrypted disk.'
+    Invoke-RegControl @('11.8', 'ATM', 'MEDIUM', 'Virtual memory pagefile is cleared at shutdown', "$SM\Memory Management", 'ClearPageFileAtShutdown', 'eq', 1, 0) `
+        -Rationale 'The pagefile holds swapped-out ATM application memory, including track data.'
+    Invoke-RegControl @('11.9', 'ATM', 'MEDIUM', 'Complete memory dumps are not configured', 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl', 'CrashDumpEnabled', 'ne', 1, 7) `
+        -Rationale 'A complete dump writes user-mode memory of the ATM application (track data) to MEMORY.DMP.'
+    $ld = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+    $ldExists = Test-Path $ld
+    $ldType = Get-RegValue $ld 'DumpType'
+    $ldEff = if ($null -eq $ldType) { 1 } else { [int]$ldType }   # WER default DumpType is 1 (mini dump)
+    Add-Control -Id '11.10' -Title 'No full user-mode crash dumps (WER LocalDumps) of the ATM application' -Status $(if (-not $ldExists -or $ldEff -eq 1) { 'PASS' } else { 'FAIL' }) `
+        -Level 'ATM' -Severity 'HIGH' -Expected 'LocalDumps absent, or DumpType = 1 (mini dump)' `
+        -Actual $(if ($ldExists) { 'LocalDumps present; DumpType={0}; DumpFolder={1}' -f $ldEff, (Format-Nz (Get-RegValue $ld 'DumpFolder')) } else { 'Not configured' }) `
+        -Remediation 'Remove LocalDumps on production terminals or restrict it to DumpType 1, and purge existing .dmp files.' `
+        -Rationale 'A crash of the ATM application with full dumps writes card track data and possibly key material to disk.'
+    Invoke-RegControl @('11.11', 'ATM', 'MEDIUM', 'Windows Error Reporting is disabled (no crash data leaves the terminal)', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting|HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting', 'Disabled', 'eq', 1, $null)
+    foreach ($w in @(@('11.12', 'bthserv', 'Bluetooth Support Service', 'MEDIUM'), @('11.13', 'WlanSvc', 'WLAN AutoConfig', 'LOW'))) {
+        $s = $svcs[$w[1].ToLower()]
+        $ok = ($null -eq $s -or "$($s.StartMode)" -eq 'Disabled')
+        Add-Control -Id $w[0] -Title ("{0} ({1}) is Disabled or Not Installed" -f $w[2], $w[1]) -Status $(if ($ok) { 'PASS' } else { 'FAIL' }) -Level 'ATM' -Severity $w[3] `
+            -Expected 'Disabled or Not Installed' -Actual $(if ($null -eq $s) { 'Not installed' } else { 'StartMode={0}, State={1}' -f $s.StartMode, $s.State }) `
+            -Remediation ('Set-Service {0} -StartupType Disabled, unless a documented connectivity design requires it.' -f $w[1])
+    }
+
+    # ------------------------------------------------------------
+    Write-SubBanner '12. ATM Physical & Manual Verification'
+    # ------------------------------------------------------------
+    $manual = @(
+        @('12.1', 'CRITICAL', 'BIOS/UEFI supervisor password is set and unique per terminal', 'Enter firmware setup on site; confirm a password prompt and that it is not a vendor default.'),
+        @('12.2', 'CRITICAL', 'Boot from USB / optical / network (PXE) is disabled in firmware', 'Confirm the boot order is locked to the internal disk and external boot options are disabled.'),
+        @('12.3', 'CRITICAL', 'Dispenser communication is authenticated/encrypted (vendor "protected dispenser" level)', 'Confirm the CDM requires physical authentication or an encrypted host link, so a black-box device on the dispenser cable cannot dispense.'),
+        @('12.4', 'HIGH',     'Top-box (PC core enclosure) lock is unique, not a common vendor key', 'Inspect the top-hat lock type and the key management.'),
+        @('12.5', 'HIGH',     'EPP / PIN pad is PCI PTS POI approved and keys are loaded under TR-31 / remote key loading', 'Check the EPP approval number and the key-loading procedure.'),
+        @('12.6', 'HIGH',     'Host link to the authoriser is encrypted (TLS / VPN) and mutually authenticated', 'Review the network design or a capture; confirm no cleartext NDC/DDC messages.'),
+        @('12.7', 'MEDIUM',   'Anti-skimming / card-reader protection and tamper sensors are fitted and alarmed', 'Inspect the fascia and confirm tamper alerts reach monitoring.'),
+        @('12.8', 'MEDIUM',   'Physical ports in the top box are blocked or sealed with tamper-evident seals', 'Inspect the USB and serial ports inside the enclosure.')
+    )
+    foreach ($m in $manual) {
+        Add-Control -Id $m[0] -Title $m[2] -Status 'MANUAL' -Level 'ATM' -Severity $m[1] -Expected 'Verified on site' -Actual 'Not determinable from the OS' -Remediation $m[3]
+    }
+}
+
+
+# ============================================================
+#  HOST ENUMERATION MODEL  (full inventory)
+# ============================================================
+#
+# Phase 17 enumerates the host completely - system, accounts, network,
+# services, drivers, processes, software, persistence, security products,
+# certificates, devices and credential-bearing locations - into tables.
+# Nothing is sampled: every row is kept. The tables are rendered in the HTML
+# report and exported to enumeration.json, enumeration.txt and one CSV per
+# table. Values that can carry secrets (command lines, environment, task
+# arguments) pass through Protect-Secret; credential stores are reported by
+# presence and size only, never by content.
+
+$script:Inventory    = New-Object System.Collections.ArrayList
+$script:CompanyCache = @{}
+
+function Format-InvCell {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [datetime]) {
+        if ($Value.Year -lt 1980) { return '' }
+        return $Value.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($Value -is [bool]) { if ($Value) { return 'Yes' } else { return 'No' } }
+    if ($Value -is [double] -or $Value -is [single] -or $Value -is [decimal]) {
+        return $Value.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($Value -is [array]) { return ((@($Value) | ForEach-Object { Format-InvCell $_ }) -join ', ') }
+    try { return ("$Value").Trim() } catch { return '' }
+}
+
+function ConvertFrom-WmiDate {
+    param($Value)
+    if ($null -eq $Value -or "$Value" -eq '') { return $null }
+    if ($Value -is [datetime]) { return $Value }
+    try { return [Management.ManagementDateTimeConverter]::ToDateTime("$Value") } catch { return $null }
+}
+
+function ConvertFrom-SystemTime {
+    # 16-byte SYSTEMTIME blobs (NetworkList profiles).
+    param($Bytes)
+    try {
+        $b = [byte[]]$Bytes
+        if ($b.Length -lt 14) { return $null }
+        return New-Object DateTime ([BitConverter]::ToUInt16($b, 0)), ([BitConverter]::ToUInt16($b, 2)), ([BitConverter]::ToUInt16($b, 6)),
+                                   ([BitConverter]::ToUInt16($b, 8)), ([BitConverter]::ToUInt16($b, 10)), ([BitConverter]::ToUInt16($b, 12))
+    } catch { return $null }
+}
+
+function Format-GB {
+    param($Bytes)
+    if ($null -eq $Bytes -or "$Bytes" -eq '') { return '' }
+    return ([double]$Bytes / 1GB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-ImagePath {
+    # Executable path from a service / driver ImagePath or a command line.
+    param([string]$CommandLine)
+    if (-not $CommandLine) { return '' }
+    $c = $CommandLine.Trim()
+    if ($c.StartsWith('"')) {
+        $e = $c.IndexOf('"', 1)
+        if ($e -gt 1) { $c = $c.Substring(1, $e - 1) }
+    } elseif ($c -match '^(.+?\.(exe|sys|dll))(\s|$)') { $c = $matches[1] }
+    $c = $c -replace '^\\\?\?\\', ''
+    if ($c -match '^(?i)\\SystemRoot\\(.*)$') { $c = Join-Path $env:SystemRoot $matches[1] }
+    elseif ($c -match '^(?i)system32\\') { $c = Join-Path $env:SystemRoot $c }
+    return [Environment]::ExpandEnvironmentVariables($c)
+}
+
+function Get-FileCompany {
+    param([string]$Path)
+    if (-not $Path) { return '' }
+    if ($script:CompanyCache.ContainsKey($Path)) { return $script:CompanyCache[$Path] }
+    $co = ''
+    try { if (Test-Path -LiteralPath $Path) { $co = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path).CompanyName } } catch { }
+    $script:CompanyCache[$Path] = ("$co").Trim()
+    return $script:CompanyCache[$Path]
+}
+
+function Get-RegTree {
+    # reg.exe query /s parsed into key -> @{ value = data }. reg.exe takes an
+    # explicit /reg:64 view, so a 32-bit host (-Relaunch32) still reads the
+    # 64-bit hive.
+    param([string]$Key, [string]$View)
+    $map = @{}
+    $a = @('query', $Key, '/s')
+    if ($View) { $a += ('/reg:' + $View) }
+    $cur = $null
+    foreach ($line in @(& reg.exe @a 2>$null)) {
+        $l = "$line"
+        if ($l -match '^HKEY_') { $cur = $l.Trim(); if (-not $map.ContainsKey($cur)) { $map[$cur] = @{} }; continue }
+        if ($cur -and $l -match '^\s{4}(.+?)\s{4}(REG_[A-Z_]+)(\s{4}(.*))?$') { $map[$cur][$matches[1]] = "$($matches[4])" }
+    }
+    return $map
+}
+
+function Add-InventoryTable {
+    # Runs one collector into its own table. The collector receives an
+    # ArrayList and adds one array per row; a failing collector costs only its
+    # own table, and the error is shown in the report.
+    param([string]$Group, [string]$Title, [string[]]$Columns, [scriptblock]$Collect, [int[]]$SortBy = @(), [string]$Note = '')
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $raw = New-Object System.Collections.ArrayList
+    $err = ''
+    try { & $Collect $raw } catch { $err = $_.Exception.Message }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($r in $raw) {
+        if ($null -eq $r) { continue }
+        $cells = @($r)
+        $vals = New-Object string[] $Columns.Count
+        for ($i = 0; $i -lt $Columns.Count; $i++) {
+            $cv = ''
+            if ($i -lt $cells.Count) { try { $cv = Format-InvCell $cells[$i] } catch { $cv = '' } }
+            $vals[$i] = $cv
+        }
+        $null = $rows.Add($vals)
+    }
+    $arr = $rows.ToArray()
+    if ($SortBy.Count -and $arr.Length -gt 1) {
+        $keys = New-Object string[] $arr.Length
+        for ($i = 0; $i -lt $arr.Length; $i++) {
+            $k = @()
+            foreach ($c in $SortBy) { $k += $arr[$i][$c] }
+            $keys[$i] = ($k -join [char]1).ToLowerInvariant()
+        }
+        [Array]::Sort($keys, $arr)
+    }
+    $null = $script:Inventory.Add((New-Record @('Group', 'Title', 'Columns', 'Rows', 'Note', 'Error') @($Group, $Title, $Columns, $arr, $Note, $err)))
+    $msg = '  {0,-52} {1,6} row(s) {2,6:N1}s' -f $Title, $arr.Length, $sw.Elapsed.TotalSeconds
+    if ($err) { Write-Log ($msg + '  collector error: ' + $err) 'WARNING' } else { Write-Log $msg }
+}
+
+function Export-Inventory {
+    # enumeration.txt (every table, fixed-width), enumeration.json and one CSV
+    # per table under enumeration\.
+    param([string]$Dir)
+    if ($script:Inventory.Count -eq 0) { return }
+    $csvDir = Join-Path $Dir 'enumeration'
+    $null = New-Item -ItemType Directory -Path $csvDir -Force -ErrorAction SilentlyContinue
+    $txt = New-Object System.Text.StringBuilder
+    $json = New-Object System.Collections.ArrayList
+    $n = 0
+    foreach ($tb in $script:Inventory) {
+        $n++
+        $slug = '{0:D2}-{1}' -f $n, (($tb.Title -replace '[^A-Za-z0-9]+', '-').Trim('-').ToLower())
+        $objs = New-Object System.Collections.ArrayList
+        foreach ($r in $tb.Rows) { $null = $objs.Add((New-Record $tb.Columns $r)) }
+        if ($objs.Count) { $objs | Export-Csv -Path (Join-Path $csvDir "$slug.csv") -NoTypeInformation -Encoding UTF8 }
+        $null = $txt.AppendLine(('==== {0} / {1}  ({2} rows) ====' -f $tb.Group, $tb.Title, $objs.Count))
+        if ($tb.Note) { $null = $txt.AppendLine('Note: ' + $tb.Note) }
+        if ($tb.Error) { $null = $txt.AppendLine('Collector error: ' + $tb.Error) }
+        if ($objs.Count) { $null = $txt.AppendLine((($objs | Format-Table -AutoSize -Wrap | Out-String -Width 4096).TrimEnd())) }
+        $null = $txt.AppendLine('')
+        $null = $json.Add((New-Record @('group', 'title', 'note', 'error', 'rows') @($tb.Group, $tb.Title, $tb.Note, $tb.Error, $objs.ToArray())))
+    }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText((Join-Path $Dir 'enumeration.txt'), $txt.ToString(), $utf8)
+    if (Test-Cmd 'ConvertTo-Json') {
+        $doc = New-Record @('tool', 'version', 'host', 'generated', 'tables') @($script:ToolName, $script:ToolVersion, $env:COMPUTERNAME, (Get-Date -Format 's'), $json.ToArray())
+        [IO.File]::WriteAllText((Join-Path $Dir 'enumeration.json'), ($doc | ConvertTo-Json -Depth 6), $utf8)
+    }
+}
+
+# ============================================================
+#  PHASE 17 : HOST ENUMERATION
+# ============================================================
+Invoke-Phase 17 'HOST ENUMERATION (full inventory)' {
+    $adminNote = if ($script:IsAdmin) { '' } else { 'Not elevated: this table can be incomplete. Re-run as administrator for the full view.' }
+    $svcAll  = @(Get-Wmi 'Win32_Service' | Where-Object { $_ })
+    $procAll = @(Get-Wmi 'Win32_Process' | Where-Object { $_ })
+    $procById = @{}
+    foreach ($p in $procAll) { $procById[[int]$p.ProcessId] = $p }
+    $nicAll = @(Get-Wmi 'Win32_NetworkAdapterConfiguration' 'IPEnabled=TRUE' | Where-Object { $_ })
+    $profRoot = if ($env:PUBLIC) { Split-Path $env:PUBLIC -Parent } else { Join-Path $env:SystemDrive 'Users' }
+    $profiles = @(Get-ChildItem -LiteralPath $profRoot -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer -and $_.Name -notmatch '^(Public|Default|Default User|All Users)$' })
+
+    # ------------------------------------------------------------
+    Write-SubBanner 'System'
+    # ------------------------------------------------------------
+    Add-InventoryTable 'System' 'Host summary' @('Property', 'Value') {
+        param($T)
+        $os = Get-OsInfo
+        $cs = Get-CsInfo
+        $bios = @(Get-Wmi 'Win32_BIOS')[0]
+        $cpus = @(Get-Wmi 'Win32_Processor' | Where-Object { $_ })
+        $cv = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        $roles = @('Standalone workstation', 'Member workstation', 'Standalone server', 'Member server', 'Backup domain controller', 'Primary domain controller')
+        $boot = ConvertFrom-WmiDate $os.LastBootUpTime
+        $ubr = Get-RegValue $cv 'UBR'
+        $dg = @(Get-WmiNs 'root\Microsoft\Windows\DeviceGuard' 'Win32_DeviceGuard')[0]
+        $mp = $null
+        if (Test-Cmd 'Get-MpComputerStatus') { try { $mp = Get-MpComputerStatus -ErrorAction Stop } catch { } }
+        $ts = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+        $rdpOn = ((Get-RegValue $ts 'fDenyTSConnections') -eq 0)
+        $rdpPort = Get-RegValue "$ts\WinStations\RDP-Tcp" 'PortNumber'
+        $nla = Get-RegValue "$ts\WinStations\RDP-Tcp" 'UserAuthentication'
+        $svcState = { param($n) $s = $svcAll | Where-Object { $_.Name -eq $n } | Select-Object -First 1; if ($s) { '{0} ({1})' -f $s.State, $s.StartMode } else { 'not installed' } }
+        $wu = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'WUServer'
+        $sbe = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' 'UEFISecureBootEnabled'
+        $sac = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' 'VerifiedAndReputablePolicyState'
+        $tz = ''
+        try { $tz = [TimeZoneInfo]::Local.DisplayName } catch { $tz = [TimeZone]::CurrentTimeZone.StandardName }
+        $vbs = 'not reported'; $vbsSvc = ''; $umci = 'not reported'
+        if ($dg) {
+            $vbs = switch ([int]$dg.VirtualizationBasedSecurityStatus) { 0 { 'Off' } 1 { 'Configured, not running' } 2 { 'Running' } default { "$($dg.VirtualizationBasedSecurityStatus)" } }
+            $vbsSvc = (@($dg.SecurityServicesRunning) | ForEach-Object {
+                switch ([int]$_) { 1 { 'Credential Guard' } 2 { 'HVCI (memory integrity)' } 3 { 'System Guard Secure Launch' } 4 { 'SMM firmware measurement' } default { } } }) -join ', '
+            if ($null -ne $dg.UsermodeCodeIntegrityPolicyEnforcementStatus) {
+                $umci = switch ([int]$dg.UsermodeCodeIntegrityPolicyEnforcementStatus) { 0 { 'Off' } 1 { 'Audit' } 2 { 'Enforced' } default { '' } }
+            }
+        }
+        $rows = @(
+            @('Hostname', $env:COMPUTERNAME),
+            @('Domain / workgroup', $cs.Domain),
+            @('Domain role', $(if ($null -ne $cs.DomainRole) { $roles[[int]$cs.DomainRole] } else { '' })),
+            @('Logon server', $env:LOGONSERVER),
+            @('Operating system', $os.Caption),
+            @('Product name', (Get-RegValue $cv 'ProductName')),
+            @('Edition', (Get-RegValue $cv 'EditionID')),
+            @('Installation type', (Get-RegValue $cv 'InstallationType')),
+            @('Release', ('{0} {1}' -f (Get-RegValue $cv 'DisplayVersion'), (Get-RegValue $cv 'ReleaseId')).Trim()),
+            @('Version / build', ('{0} (build {1}{2})' -f $os.Version, $os.BuildNumber, $(if ($null -ne $ubr) { ".$ubr" } else { '' }))),
+            @('Architecture', $os.OSArchitecture),
+            @('Installed', (ConvertFrom-WmiDate $os.InstallDate)),
+            @('Last boot', $boot),
+            @('Uptime', $(if ($boot) { $u = (Get-Date) - $boot; '{0}d {1}h {2}m' -f $u.Days, $u.Hours, $u.Minutes } else { '' })),
+            @('UI culture', [Globalization.CultureInfo]::InstalledUICulture.Name),
+            @('Time zone', $tz),
+            @('Manufacturer / model', ('{0} / {1}' -f $cs.Manufacturer, $cs.Model)),
+            @('BIOS', ('{0} {1} ({2})' -f $bios.Manufacturer, $bios.SMBIOSBIOSVersion, (Format-InvCell (ConvertFrom-WmiDate $bios.ReleaseDate)))),
+            @('Serial number', $bios.SerialNumber),
+            @('Firmware', $(if ($env:firmware_type) { $env:firmware_type } else { 'not reported' })),
+            @('Secure Boot', $(if ($sbe -eq 1) { 'On' } elseif ($sbe -eq 0) { 'Off' } else { 'not reported' })),
+            @('Processor', (($cpus | ForEach-Object { "$($_.Name)".Trim() }) -join '; ')),
+            @('Cores / logical processors', ('{0} / {1}' -f ($cpus | Measure-Object NumberOfCores -Sum).Sum, ($cpus | Measure-Object NumberOfLogicalProcessors -Sum).Sum)),
+            @('Memory (GB)', (Format-GB $cs.TotalPhysicalMemory)),
+            @('Virtualization-based security', $vbs),
+            @('VBS services running', $vbsSvc),
+            @('WDAC user-mode code integrity', $umci),
+            @('Smart App Control', $(switch ($sac) { 0 { 'Off' } 1 { 'On' } 2 { 'Evaluation' } default { 'not reported' } })),
+            @('Remote Desktop', ('{0}, port {1}, NLA {2}' -f $(if ($rdpOn) { 'Enabled' } else { 'Disabled' }), $rdpPort, $(if ($nla -eq 1) { 'on' } else { 'off' }))),
+            @('WinRM service', (& $svcState 'WinRM')),
+            @('Remote Registry service', (& $svcState 'RemoteRegistry')),
+            @('OpenSSH server', (& $svcState 'sshd')),
+            @('Windows Update source', $(if ($wu) { "WSUS: $wu" } else { 'Microsoft Update (no WSUS policy)' })),
+            @('Microsoft Defender', $(if ($mp) { 'AV {0}, real-time {1}, tamper protection {2}, signatures {3}' -f $mp.AntivirusEnabled, $mp.RealTimeProtectionEnabled, $mp.IsTamperProtected, (Format-InvCell $mp.AntivirusSignatureLastUpdated) } else { 'not reported' })),
+            @('PowerShell', ('{0} ({1}, {2} language mode)' -f $PSVersionTable.PSVersion, $(if ([IntPtr]::Size -eq 8) { '64-bit' } else { '32-bit' }), $ExecutionContext.SessionState.LanguageMode)),
+            @('CLR', "$($PSVersionTable.CLRVersion)"),
+            @('Execution policy (effective)', "$(try { Get-ExecutionPolicy } catch { '' })"),
+            @('Assessed as', ('{0}\{1}{2}' -f $env:USERDOMAIN, $env:USERNAME, $(if ($script:IsAdmin) { ' (elevated)' } else { ' (not elevated)' })))
+        )
+        foreach ($r in $rows) { $null = $T.Add($r) }
+    }
+
+    Add-InventoryTable 'System' 'Storage volumes' @('Drive', 'Label', 'Type', 'File system', 'Size (GB)', 'Free (GB)', 'BitLocker', 'Network path') {
+        param($T)
+        $bl = @{}
+        foreach ($v in @(Get-WmiNs 'root\CIMV2\Security\MicrosoftVolumeEncryption' 'Win32_EncryptableVolume')) {
+            if ($v) { $bl["$($v.DriveLetter)"] = $v.ProtectionStatus }
+        }
+        foreach ($d in @(Get-Wmi 'Win32_LogicalDisk' | Where-Object { $_ })) {
+            $type = switch ([int]$d.DriveType) { 2 { 'Removable' } 3 { 'Fixed' } 4 { 'Network' } 5 { 'Optical' } 6 { 'RAM disk' } default { 'Unknown' } }
+            $b = if ($bl.ContainsKey("$($d.DeviceID)")) { switch ([int]$bl["$($d.DeviceID)"]) { 0 { 'Protection off' } 1 { 'Protection on' } default { 'Unknown' } } }
+                 elseif ($script:IsAdmin) { 'Not encrypted / not encryptable' } else { 'n/a (needs elevation)' }
+            $null = $T.Add(@($d.DeviceID, $d.VolumeName, $type, $d.FileSystem, (Format-GB $d.Size), (Format-GB $d.FreeSpace), $b, $d.ProviderName))
+        }
+    } -SortBy @(0)
+
+    Add-InventoryTable 'System' 'Installed updates (hotfixes)' @('HotFix ID', 'Description', 'Installed on', 'Installed by') {
+        param($T)
+        foreach ($h in @(Get-Wmi 'Win32_QuickFixEngineering' | Where-Object { $_ })) {
+            $null = $T.Add(@($h.HotFixID, $h.Description, $h.InstalledOn, $h.InstalledBy))
+        }
+    } -SortBy @(0)
+
+    Add-InventoryTable 'System' 'Installed software' @('Name', 'Version', 'Publisher', 'Installed', 'Scope', 'Install location') {
+        param($T)
+        $seen = @{}
+        $addEntries = {
+            param($Entries, [string]$Scope)
+            foreach ($e in $Entries) {
+                if ($null -eq $e) { continue }
+                $name = "$($e.DisplayName)".Trim()
+                if (-not $name) { continue }
+                if ("$($e.SystemComponent)" -match '^(1|0x1)$') { continue }
+                $ver = "$($e.DisplayVersion)".Trim()
+                $key = "$name|$ver|$Scope"
+                if ($seen.ContainsKey($key)) { continue }
+                $seen[$key] = 1
+                $d = "$($e.InstallDate)".Trim()
+                if ($d -match '^(\d{4})(\d{2})(\d{2})$') { $d = '{0}-{1}-{2}' -f $matches[1], $matches[2], $matches[3] }
+                $null = $T.Add(@($name, $ver, "$($e.Publisher)", $d, $Scope, "$($e.InstallLocation)"))
+            }
+        }
+        $un = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+        $os64 = ([IntPtr]::Size -eq 8) -or [bool]$env:PROCESSOR_ARCHITEW6432
+        if ([IntPtr]::Size -eq 8) {
+            & $addEntries @(Get-ItemProperty "HKLM:\$un\*" -ErrorAction SilentlyContinue) 'Machine (64-bit)'
+            & $addEntries @(Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue) 'Machine (32-bit)'
+        } elseif ($os64) {
+            # 32-bit host on a 64-bit OS: the provider sees the 32-bit view only.
+            & $addEntries @(Get-ItemProperty "HKLM:\$un\*" -ErrorAction SilentlyContinue) 'Machine (32-bit)'
+            $tree = Get-RegTree "HKLM\$un" '64'
+            & $addEntries @($tree.Values) 'Machine (64-bit)'
+        } else {
+            & $addEntries @(Get-ItemProperty "HKLM:\$un\*" -ErrorAction SilentlyContinue) 'Machine'
+        }
+        & $addEntries @(Get-ItemProperty "HKCU:\$un\*" -ErrorAction SilentlyContinue) 'Current user'
+    } -SortBy @(0)
+
+    Add-InventoryTable 'System' 'Enabled Windows optional features' @('Feature', 'Caption') {
+        param($T)
+        foreach ($f in @(Get-Wmi 'Win32_OptionalFeature' 'InstallState=1' | Where-Object { $_ })) { $null = $T.Add(@($f.Name, $f.Caption)) }
+    } -SortBy @(0)
+
+    Add-InventoryTable 'System' 'PowerShell and .NET runtimes' @('Component', 'Version / setting', 'Location') {
+        param($T)
+        $e1 = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\PowerShell\1\PowerShellEngine' 'PowerShellVersion'
+        if ($e1) { $null = $T.Add(@('Windows PowerShell engine (1/2.0 key)', $e1, 'HKLM\SOFTWARE\Microsoft\PowerShell\1\PowerShellEngine')) }
+        $e3 = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\PowerShell\3\PowerShellEngine' 'PowerShellVersion'
+        if ($e3) { $null = $T.Add(@('Windows PowerShell engine (3.0+ key)', $e3, 'HKLM\SOFTWARE\Microsoft\PowerShell\3\PowerShellEngine')) }
+        foreach ($d in @(Get-ChildItem (Join-Path $env:ProgramFiles 'PowerShell') -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer })) {
+            $exe = Join-Path $d.FullName 'pwsh.exe'
+            if (Test-Path -LiteralPath $exe) { $null = $T.Add(@('PowerShell 7+', (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion, $exe)) }
+        }
+        foreach ($k in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP' -ErrorAction SilentlyContinue)) {
+            if ($k.PSChildName -notmatch '^v') { continue }
+            $v = Get-RegValue $k.PSPath 'Version'
+            if ($v) { $null = $T.Add(@(".NET Framework $($k.PSChildName)", $v, $k.Name)) }
+            foreach ($s in @(Get-ChildItem $k.PSPath -ErrorAction SilentlyContinue)) {
+                $sv = Get-RegValue $s.PSPath 'Version'
+                $rel = Get-RegValue $s.PSPath 'Release'
+                if ($sv) { $null = $T.Add(@((".NET Framework {0}\{1}" -f $k.PSChildName, $s.PSChildName), $(if ($rel) { "$sv (release $rel)" } else { $sv }), $s.Name)) }
+            }
+        }
+        try { foreach ($p in @(Get-ExecutionPolicy -List)) { $null = $T.Add(@("Execution policy: $($p.Scope)", "$($p.ExecutionPolicy)", '')) } } catch { }
+    }
+
+    Add-InventoryTable 'System' 'Applied Group Policy objects (computer)' @('GPO', 'Link', 'Path') {
+        param($T)
+        foreach ($k in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\State\Machine\GPO-List' -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+            if ($p) { $null = $T.Add(@($p.DisplayName, $p.Link, $p.FileSysPath)) }
+        }
+    }
+
+    # ------------------------------------------------------------
+    Write-SubBanner 'Accounts'
+    # ------------------------------------------------------------
+    Add-InventoryTable 'Accounts' 'Local users' @('User', 'Enabled', 'Password required', 'Password expires', 'Locked out', 'Last logon', 'Password age (days)', 'Bad password count', 'SID', 'Full name', 'Description') {
+        param($T)
+        $c = [ADSI]("WinNT://$env:COMPUTERNAME,computer")
+        $ch = $c.psbase.Children
+        $null = $ch.SchemaFilter.Add('user')
+        foreach ($u in $ch) {
+            $flags = 0;  try { $flags = [int]$u.UserFlags.Value } catch { }
+            # An account that never logged on has no LastLogin in the ADSI
+            # cache; .Value then yields a method object, not a date.
+            $last = 'Never'; try { $lv = $u.LastLogin.Value; if ($lv -is [datetime]) { $last = $lv } } catch { }
+            $age = '';   try { $age = [Math]::Floor([double]$u.PasswordAge.Value / 86400) } catch { }
+            $bad = '';   try { $bad = $u.BadPasswordAttempts.Value } catch { }
+            $sid = '';   try { $sid = (New-Object Security.Principal.SecurityIdentifier($u.objectSid.Value, 0)).Value } catch { }
+            $full = '';  try { $full = "$($u.FullName.Value)" } catch { }
+            $desc = '';  try { $desc = "$($u.Description.Value)" } catch { }
+            $null = $T.Add(@("$($u.psbase.Name)", (-not ($flags -band 0x2)), (-not ($flags -band 0x20)), (-not ($flags -band 0x10000)),
+                             [bool]($flags -band 0x10), $last, $age, $bad, $sid, $full, $desc))
+        }
+    } -SortBy @(0)
+
+    Add-InventoryTable 'Accounts' 'Local groups and members' @('Group', 'Member', 'Class', 'Scope') {
+        param($T)
+        $c = [ADSI]("WinNT://$env:COMPUTERNAME,computer")
+        $ch = $c.psbase.Children
+        $null = $ch.SchemaFilter.Add('group')
+        foreach ($g in $ch) {
+            $gn = "$($g.psbase.Name)"
+            $mem = @()
+            try { $mem = @($g.psbase.Invoke('Members')) } catch { }
+            if ($mem.Count -eq 0) { $null = $T.Add(@($gn, '(no members)', '', '')); continue }
+            foreach ($m in $mem) {
+                $path = ''; $cls = ''
+                try { $path = "$($m.GetType().InvokeMember('ADsPath', 'GetProperty', $null, $m, $null))" } catch { }
+                try { $cls = "$($m.GetType().InvokeMember('Class', 'GetProperty', $null, $m, $null))" } catch { }
+                $parts = @(($path -replace '^WinNT://', '') -split '/')
+                if ($parts.Count -ge 3) { $name = $parts[$parts.Count - 2] + '\' + $parts[$parts.Count - 1]; $scope = 'local' }
+                elseif ($parts.Count -eq 1) { $name = $parts[0]; $scope = $(if ($name -match '^S-1-') { 'unresolved SID' } else { '' }) }
+                else {
+                    $name = $parts[0] + '\' + $parts[1]
+                    $scope = $(if ($parts[0] -match '^(NT AUTHORITY|NT SERVICE|BUILTIN|NT VIRTUAL MACHINE|IIS APPPOOL|Window Manager|Font Driver Host)$') { 'well-known' } else { 'domain / other' })
+                }
+                $null = $T.Add(@($gn, $name, $cls, $scope))
+            }
+        }
+    } -SortBy @(0, 1)
+
+    Add-InventoryTable 'Accounts' 'User profiles' @('Account', 'SID', 'Profile path', 'Last used', 'Loaded', 'Special') {
+        param($T)
+        foreach ($p in @(Get-Wmi 'Win32_UserProfile' | Where-Object { $_ })) {
+            $n = '(unresolved)'
+            try { $n = (New-Object Security.Principal.SecurityIdentifier($p.SID)).Translate([Security.Principal.NTAccount]).Value } catch { }
+            $null = $T.Add(@($n, $p.SID, $p.LocalPath, (ConvertFrom-WmiDate $p.LastUseTime), $p.Loaded, $p.Special))
+        }
+    } -SortBy @(2)
+
+    Add-InventoryTable 'Accounts' 'Stored credentials (Credential Manager, current user)' @('Target', 'Kind') {
+        param($T)
+        foreach ($line in @(& cmdkey.exe /list 2>$null)) {
+            # The label text is localised; the target spec after it is not.
+            if ("$line" -match ':\s+(([A-Za-z]+):(target|interactive|batch)=.+)$') { $null = $T.Add(@($matches[1].Trim(), $matches[2])) }
+        }
+    }
+
+    # ------------------------------------------------------------
+    Write-SubBanner 'Network'
+    # ------------------------------------------------------------
+    Add-InventoryTable 'Network' 'Network adapters' @('Adapter', 'MAC', 'IP addresses', 'Subnets', 'Gateway', 'DNS servers', 'DNS suffix', 'DHCP', 'DHCP server', 'NetBIOS over TCP/IP', 'Index') {
+        param($T)
+        foreach ($n in $nicAll) {
+            $nb = switch ([int]$n.TcpipNetbiosOptions) { 0 { 'Default (DHCP)' } 1 { 'Enabled' } 2 { 'Disabled' } default { "$($n.TcpipNetbiosOptions)" } }
+            $null = $T.Add(@($n.Description, $n.MACAddress, @($n.IPAddress), @($n.IPSubnet), @($n.DefaultIPGateway), @($n.DNSServerSearchOrder),
+                             $n.DNSDomain, $n.DHCPEnabled, $n.DHCPServer, $nb, $n.InterfaceIndex))
+        }
+    }
+
+    $netstat = @()
+    try { $netstat = @(& netstat.exe -ano 2>$null) } catch { }
+    $nsRows = @()
+    foreach ($line in $netstat) {
+        # State text is localised; listening TCP is recognised by its 0:0 remote end.
+        if ("$line".Trim() -notmatch '^(TCP|UDP)\s+(\S+)\s+(\S+)\s+(?:(\S+)\s+)?(\d+)$') { continue }
+        $loc = $matches[2]; $i = $loc.LastIndexOf(':')
+        $procId = [int]$matches[5]
+        $pr = $procById[$procId]
+        $nsRows += , @($matches[1], $loc.Substring(0, $i), $loc.Substring($i + 1), $matches[3], "$($matches[4])", $procId,
+                       $(if ($pr) { $pr.Name } elseif ($procId -eq 4) { 'System' } else { '' }), $(if ($pr) { $pr.ExecutablePath } else { '' }))
+    }
+    Add-InventoryTable 'Network' 'Listening ports' @('Protocol', 'Local address', 'Port', 'PID', 'Process', 'Path') {
+        param($T)
+        foreach ($r in $nsRows) {
+            if ($r[0] -eq 'UDP' -or $r[3] -eq '0.0.0.0:0' -or $r[3] -eq '[::]:0') { $null = $T.Add(@($r[0], $r[1], $r[2], $r[5], $r[6], $r[7])) }
+        }
+    } -SortBy @(0, 2)
+
+    Add-InventoryTable 'Network' 'TCP connections' @('Local address', 'Local port', 'Remote', 'State', 'PID', 'Process') {
+        param($T)
+        foreach ($r in $nsRows) {
+            if ($r[0] -eq 'TCP' -and $r[3] -ne '0.0.0.0:0' -and $r[3] -ne '[::]:0') { $null = $T.Add(@($r[1], $r[2], $r[3], $r[4], $r[5], $r[6])) }
+        }
+    } -SortBy @(5, 2)
+
+    Add-InventoryTable 'Network' 'IPv4 routes' @('Destination', 'Mask', 'Next hop', 'Interface', 'Metric') {
+        param($T)
+        $ifName = @{}
+        foreach ($n in $nicAll) { $ifName["$($n.InterfaceIndex)"] = $n.Description }
+        foreach ($r in @(Get-Wmi 'Win32_IP4RouteTable' | Where-Object { $_ })) {
+            $ifn = $ifName["$($r.InterfaceIndex)"]
+            if (-not $ifn) { $ifn = "if $($r.InterfaceIndex)" }
+            $null = $T.Add(@($r.Destination, $r.Mask, $r.NextHop, $ifn, $r.Metric1))
+        }
+    }
+
+    Add-InventoryTable 'Network' 'ARP cache' @('Interface', 'IP address', 'MAC address', 'Type') {
+        param($T)
+        $if = ''
+        foreach ($line in @(& arp.exe -a 2>$null)) {
+            $l = "$line"
+            if ($l -match '^\S.*?(\d{1,3}(\.\d{1,3}){3})\s+---') { $if = $matches[1]; continue }
+            if ($l -match '^\s+(\d{1,3}(?:\.\d{1,3}){3})\s+([0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5})\s+(\S+)') { $null = $T.Add(@($if, $matches[1], $matches[2], $matches[3])) }
+        }
+    }
+
+    Add-InventoryTable 'Network' 'Hosts file entries' @('Address', 'Names') {
+        param($T)
+        $hf = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+        foreach ($line in @(Get-Content -LiteralPath $hf -ErrorAction SilentlyContinue)) {
+            $l = ("$line" -replace '#.*$', '').Trim()
+            if ($l -match '^(\S+)\s+(.+)$') { $null = $T.Add(@($matches[1], $matches[2].Trim())) }
+        }
+    }
+
+    Add-InventoryTable 'Network' 'SMB shares' @('Share', 'Path', 'Type', 'Description') {
+        param($T)
+        foreach ($s in @(Get-Wmi 'Win32_Share' | Where-Object { $_ })) {
+            $st = [int64]$s.Type
+            $kind = switch ($st % 2147483648) { 0 { 'Disk' } 1 { 'Print queue' } 2 { 'Device' } 3 { 'IPC' } default { "$st" } }
+            if ($st -ge 2147483648) { $kind += ' (administrative)' }
+            $null = $T.Add(@($s.Name, $s.Path, $kind, $s.Description))
+        }
+    } -SortBy @(0)
+
+    Add-InventoryTable 'Network' 'Mapped drives and network connections' @('Local', 'Remote', 'State', 'User', 'Persistent') {
+        param($T)
+        foreach ($c in @(Get-Wmi 'Win32_NetworkConnection' | Where-Object { $_ })) { $null = $T.Add(@($c.LocalName, $c.RemoteName, $c.ConnectionState, $c.UserName, $c.Persistent)) }
+    }
+
+    Add-InventoryTable 'Network' 'Known networks (network list profiles)' @('Profile', 'Type', 'Category', 'First connected', 'Last connected', 'Description') {
+        param($T)
+        foreach ($k in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles' -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+            if (-not $p) { continue }
+            $cat = switch ([int]$p.Category) { 0 { 'Public' } 1 { 'Private' } 2 { 'Domain' } default { "$($p.Category)" } }
+            $typ = switch ([int]$p.NameType) { 6 { 'Wired' } 71 { 'Wireless' } 23 { 'VPN' } 243 { 'Mobile broadband' } default { "$($p.NameType)" } }
+            $null = $T.Add(@($p.ProfileName, $typ, $cat, (ConvertFrom-SystemTime $p.DateCreated), (ConvertFrom-SystemTime $p.DateLastConnected), $p.Description))
+        }
+    } -SortBy @(0) -Note $adminNote
+
+    Add-InventoryTable 'Network' 'Proxy configuration' @('Scope', 'Setting', 'Value') {
+        param($T)
+        foreach ($line in @(& netsh.exe winhttp show proxy 2>$null)) {
+            $l = "$line".Trim()
+            if ($l -and $l -notmatch '^-+$') { $null = $T.Add(@('WinHTTP (machine)', 'netsh winhttp', $l)) }
+        }
+        $is = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+        foreach ($n in @('ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigURL', 'AutoDetect')) {
+            $v = Get-RegValue $is $n
+            if ($null -ne $v) { $null = $T.Add(@('WinINet (current user)', $n, "$v")) }
+        }
+        $pp = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings' 'ProxySettingsPerUser'
+        if ($null -ne $pp) { $null = $T.Add(@('Policy (machine)', 'ProxySettingsPerUser', "$pp")) }
+        foreach ($n in @('HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY')) {
+            $v = [Environment]::GetEnvironmentVariable($n)
+            if ($v) { $null = $T.Add(@('Environment', $n, (Protect-Secret $v))) }
+        }
+    }
+
+    Add-InventoryTable 'Network' 'Firewall rules (enabled)' @('Rule', 'Direction', 'Action', 'Program / service', 'Protocol', 'Local ports', 'Remote addresses', 'Remote ports', 'Profiles', 'Group') {
+        param($T)
+        $fw = New-Object -ComObject HNetCfg.FwPolicy2
+        foreach ($r in $fw.Rules) {
+            if (-not $r.Enabled) { continue }
+            $prot = switch ([int]$r.Protocol) { 6 { 'TCP' } 17 { 'UDP' } 1 { 'ICMPv4' } 58 { 'ICMPv6' } 256 { 'Any' } default { "$($r.Protocol)" } }
+            $pm = [int]$r.Profiles
+            $prof = if ($pm -eq 2147483647) { 'All' } else { (@(@(1, 'Domain'), @(2, 'Private'), @(4, 'Public')) | Where-Object { $pm -band $_[0] } | ForEach-Object { $_[1] }) -join ', ' }
+            $prog = "$($r.ApplicationName)"
+            if ($r.ServiceName) { $prog = ('{0} [service {1}]' -f $prog, $r.ServiceName).Trim() }
+            $null = $T.Add(@($r.Name, $(if ($r.Direction -eq 1) { 'In' } else { 'Out' }), $(if ($r.Action -eq 1) { 'Allow' } else { 'Block' }),
+                             $prog, $prot, $r.LocalPorts, $r.RemoteAddresses, $r.RemotePorts, $prof, $r.Grouping))
+        }
+    } -SortBy @(1, 2, 0)
+
+    # ------------------------------------------------------------
+    Write-SubBanner 'Services and processes'
+    # ------------------------------------------------------------
+    Add-InventoryTable 'Services & processes' 'Services' @('Service', 'Display name', 'Start mode', 'State', 'Account', 'Binary path', 'Company') {
+        param($T)
+        foreach ($s in $svcAll) {
+            $null = $T.Add(@($s.Name, $s.DisplayName, $s.StartMode, $s.State, $s.StartName, $s.PathName, (Get-FileCompany (Get-ImagePath "$($s.PathName)"))))
+        }
+    } -SortBy @(0)
+
+    Add-InventoryTable 'Services & processes' 'Kernel drivers' @('Driver', 'Display name', 'Start mode', 'State', 'Path', 'Company') {
+        param($T)
+        foreach ($d in @(Get-Wmi 'Win32_SystemDriver' | Where-Object { $_ })) {
+            $p = Get-ImagePath "$($d.PathName)"
+            $null = $T.Add(@($d.Name, $d.DisplayName, $d.StartMode, $d.State, $p, (Get-FileCompany $p)))
+        }
+    } -SortBy @(0)
+
+    Add-InventoryTable 'Services & processes' 'Running processes' @('Process', 'PID', 'Parent PID', 'Path', 'Command line', 'Company') {
+        param($T)
+        foreach ($p in $procAll) {
+            $null = $T.Add(@($p.Name, $p.ProcessId, $p.ParentProcessId, $p.ExecutablePath, (Protect-Secret "$($p.CommandLine)"), (Get-FileCompany "$($p.ExecutablePath)")))
+        }
+    } -SortBy @(0) -Note $adminNote
+
+    Add-InventoryTable 'Services & processes' 'Scheduled tasks' @('Task', 'State', 'Run as', 'Action', 'Last run', 'Next run', 'Last result', 'Source') {
+        param($T)
+        $sch = New-Object -ComObject Schedule.Service
+        $sch.Connect()
+        $stack = New-Object System.Collections.Stack
+        $stack.Push($sch.GetFolder('\'))
+        while ($stack.Count) {
+            $f = $stack.Pop()
+            try { foreach ($sub in @($f.GetFolders(0))) { $stack.Push($sub) } } catch { }
+            $tasks = @()
+            try { $tasks = @($f.GetTasks(1)) } catch { }
+            foreach ($tk in $tasks) {
+                $def = $tk.Definition
+                $acts = @()
+                foreach ($a in @($def.Actions)) {
+                    if ($a.Type -eq 0) { $acts += (Protect-Secret ('{0} {1}' -f $a.Path, $a.Arguments).Trim()) }
+                    elseif ($a.Type -eq 5) { $acts += "COM handler $($a.ClassId)" }
+                    else { $acts += "action type $($a.Type)" }
+                }
+                $state = switch ([int]$tk.State) { 1 { 'Disabled' } 2 { 'Queued' } 3 { 'Ready' } 4 { 'Running' } default { 'Unknown' } }
+                $runAs = "$($def.Principal.UserId)"
+                if (-not $runAs) { $runAs = "$($def.Principal.GroupId)" }
+                $null = $T.Add(@($tk.Path, $state, $runAs, ($acts -join ' | '), $tk.LastRunTime, $tk.NextRunTime, ('0x{0:X8}' -f ([int64]$tk.LastTaskResult -band 4294967295)),
+                                 $(if ($tk.Path -like '\Microsoft\*') { 'Microsoft' } else { 'Custom / third-party' })))
+            }
+        }
+    } -SortBy @(7, 0) -Note $adminNote
+
+    # ------------------------------------------------------------
+    Write-SubBanner 'Persistence'
+    # ------------------------------------------------------------
+    Add-InventoryTable 'Persistence' 'Autostart locations' @('Category', 'Location', 'Entry', 'Command / value') {
+        param($T)
+        $runKeys = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunServices',
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce',
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run'
+        )
+        foreach ($k in $runKeys) {
+            foreach ($v in @(Get-RegValues $k)) { $null = $T.Add(@('Run key', ($k -replace ':', ''), $v.Name, (Protect-Secret "$($v.Value)"))) }
+        }
+        foreach ($k in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnceEx', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnceEx')) {
+            foreach ($sk in @(Get-ChildItem $k -ErrorAction SilentlyContinue)) {
+                foreach ($v in @(Get-RegValues $sk.PSPath)) { $null = $T.Add(@('RunOnceEx', $sk.Name, $v.Name, "$($v.Value)")) }
+            }
+        }
+        $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+        foreach ($n in @('Shell', 'Userinit', 'Taskman', 'AppSetup', 'GinaDLL', 'System', 'VmApplet')) {
+            $v = Get-RegValue $wl $n
+            if ($null -ne $v -and "$v" -ne '') { $null = $T.Add(@('Winlogon', 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon', $n, "$v")) }
+        }
+        $hs = Get-RegValue 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon' 'Shell'
+        if ($hs) { $null = $T.Add(@('Winlogon', 'HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon', 'Shell', "$hs")) }
+        foreach ($k in @('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows')) {
+            $ai = Get-RegValue $k 'AppInit_DLLs'
+            if ($ai) { $null = $T.Add(@('AppInit_DLLs', ($k -replace ':', ''), ('AppInit_DLLs (LoadAppInit_DLLs={0})' -f (Get-RegValue $k 'LoadAppInit_DLLs')), "$ai")) }
+        }
+        foreach ($sk in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options' -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty $sk.PSPath -ErrorAction SilentlyContinue
+            if (-not $p) { continue }
+            foreach ($n in @('Debugger', 'VerifierDlls', 'GlobalFlag')) {
+                $v = $p.$n
+                if ($null -ne $v -and "$v" -ne '' -and -not ($n -eq 'GlobalFlag' -and "$v" -eq '0')) { $null = $T.Add(@('Image File Execution Options', "IFEO\$($sk.PSChildName)", $n, "$v")) }
+            }
+        }
+        foreach ($sk in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit' -ErrorAction SilentlyContinue)) {
+            $v = Get-RegValue $sk.PSPath 'MonitorProcess'
+            if ($v) { $null = $T.Add(@('SilentProcessExit', "SilentProcessExit\$($sk.PSChildName)", 'MonitorProcess', "$v")) }
+        }
+        $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+        foreach ($n in @('Authentication Packages', 'Security Packages', 'Notification Packages')) {
+            $v = Get-RegValue $lsa $n
+            if ($null -ne $v) { $null = $T.Add(@('LSA packages', 'HKLM\SYSTEM\CurrentControlSet\Control\Lsa', $n, ((@($v) | Where-Object { "$_" }) -join ', '))) }
+        }
+        $v = Get-RegValue "$lsa\OSConfig" 'Security Packages'
+        if ($null -ne $v) { $null = $T.Add(@('LSA packages', 'HKLM\SYSTEM\CurrentControlSet\Control\Lsa\OSConfig', 'Security Packages', ((@($v) | Where-Object { "$_" }) -join ', '))) }
+        $v = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'BootExecute'
+        if ($null -ne $v) { $null = $T.Add(@('Boot execute', 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager', 'BootExecute', ((@($v) | Where-Object { "$_" }) -join ', '))) }
+        foreach ($sk in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors' -ErrorAction SilentlyContinue)) {
+            $v = Get-RegValue $sk.PSPath 'Driver'
+            if ($v) { $null = $T.Add(@('Print monitor', 'HKLM\SYSTEM\CurrentControlSet\Control\Print\Monitors', $sk.PSChildName, "$v")) }
+        }
+        foreach ($sk in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders' -ErrorAction SilentlyContinue)) {
+            $v = Get-RegValue $sk.PSPath 'DllName'
+            if ($v) { $null = $T.Add(@('Time provider', 'HKLM\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders', $sk.PSChildName, "$v")) }
+        }
+        foreach ($v in @(Get-RegValues 'HKLM:\SOFTWARE\Microsoft\NetSh')) { $null = $T.Add(@('Netsh helper', 'HKLM\SOFTWARE\Microsoft\NetSh', $v.Name, "$($v.Value)")) }
+        foreach ($k in @('HKLM:\SOFTWARE\Microsoft\Command Processor', 'HKCU:\Software\Microsoft\Command Processor')) {
+            $v = Get-RegValue $k 'AutoRun'
+            if ($v) { $null = $T.Add(@('cmd.exe AutoRun', ($k -replace ':', ''), 'AutoRun', "$v")) }
+        }
+        foreach ($sk in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components' -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty $sk.PSPath -ErrorAction SilentlyContinue
+            if ($p -and "$($p.StubPath)".Trim()) { $null = $T.Add(@('Active Setup', "Active Setup\$($sk.PSChildName)", "$($p.'(default)')", "$($p.StubPath)")) }
+        }
+        $folders = @(Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\StartUp')
+        foreach ($u in $profiles) { $folders += (Join-Path $u.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup') }
+        $sh = $null
+        try { $sh = New-Object -ComObject WScript.Shell } catch { }
+        foreach ($f in $folders) {
+            foreach ($i in @(Get-ChildItem -LiteralPath $f -Force -ErrorAction SilentlyContinue)) {
+                if ($i.PSIsContainer -or $i.Name -eq 'desktop.ini') { continue }
+                $target = $i.FullName
+                if ($sh -and $i.Extension -eq '.lnk') { try { $lk = $sh.CreateShortcut($i.FullName); $target = ('{0} {1}' -f $lk.TargetPath, $lk.Arguments).Trim() } catch { } }
+                $null = $T.Add(@('Startup folder', $f, $i.Name, $target))
+            }
+        }
+    } -SortBy @(0, 1, 2)
+
+    Add-InventoryTable 'Persistence' 'WMI event subscriptions' @('Type', 'Name', 'Detail') {
+        param($T)
+        foreach ($f in @(Get-WmiNs 'root\subscription' '__EventFilter')) { if ($f) { $null = $T.Add(@('Event filter', $f.Name, "$($f.Query)")) } }
+        foreach ($c in @(Get-WmiNs 'root\subscription' '__EventConsumer')) {
+            if (-not $c) { continue }
+            $cls = "$($c.__CLASS)"
+            if (-not $cls -and $c.CimClass) { $cls = "$($c.CimClass.CimClassName)" }
+            $d = @($c.CommandLineTemplate, $c.ExecutablePath, $c.ScriptFileName, $c.ScriptText) | Where-Object { $_ }
+            $null = $T.Add(@("Consumer ($cls)", $c.Name, (Protect-Secret (@($d) -join ' | '))))
+        }
+        foreach ($b in @(Get-WmiNs 'root\subscription' '__FilterToConsumerBinding')) { if ($b) { $null = $T.Add(@('Binding', '', ('{0} -> {1}' -f $b.Filter, $b.Consumer))) } }
+    } -Note $adminNote
+
+    # ------------------------------------------------------------
+    Write-SubBanner 'Security'
+    # ------------------------------------------------------------
+    Add-InventoryTable 'Security' 'Security products and agents' @('Source', 'Product / setting', 'State', 'Path / detail') {
+        param($T)
+        foreach ($cls in @('AntiVirusProduct', 'AntiSpywareProduct', 'FirewallProduct')) {
+            foreach ($p in @(Get-WmiNs 'root\SecurityCenter2' $cls)) {
+                if (-not $p) { continue }
+                $st = ''
+                try {
+                    $h = '{0:X6}' -f [int]$p.productState
+                    $st = '{0}, {1}' -f $(if ($h.Substring(2, 2) -match '^1') { 'enabled' } else { 'disabled' }), $(if ($h.Substring(4, 2) -eq '00') { 'up to date' } else { 'out of date' })
+                } catch { }
+                $null = $T.Add(@("Security Center: $cls", $p.displayName, $st, $p.pathToSignedProductExe))
+            }
+        }
+        if (Test-Cmd 'Get-MpComputerStatus') {
+            try {
+                $m = Get-MpComputerStatus -ErrorAction Stop
+                foreach ($n in @('AMRunningMode', 'AMServiceEnabled', 'AntivirusEnabled', 'RealTimeProtectionEnabled', 'BehaviorMonitorEnabled', 'IoavProtectionEnabled',
+                                 'OnAccessProtectionEnabled', 'IsTamperProtected', 'AMProductVersion', 'AMEngineVersion', 'AntivirusSignatureVersion',
+                                 'AntivirusSignatureLastUpdated', 'QuickScanEndTime', 'FullScanEndTime')) {
+                    if ($m.PSObject.Properties[$n]) { $null = $T.Add(@('Microsoft Defender', $n, $m.$n, '')) }
+                }
+            } catch { $null = $T.Add(@('Microsoft Defender', 'Get-MpComputerStatus', 'unavailable', $_.Exception.Message)) }
+        }
+        $agents = @(
+            @('^sense$', 'Microsoft Defender for Endpoint'), @('^csfalconservice$', 'CrowdStrike Falcon'), @('^sentinelagent$', 'SentinelOne'),
+            @('^cylancesvc$', 'Cylance'), @('^(cbdefense|carbonblack|cb)$', 'Carbon Black'), @('^cyveraservice$', 'Palo Alto Cortex XDR'),
+            @('^xagt$', 'Trellix (FireEye) HX'), @('^taniumclient$', 'Tanium'), @('^elastic-(agent|endpoint)$', 'Elastic Agent / Defend'),
+            @('^ekrn$', 'ESET'), @('^(savservice|sophos.*)$', 'Sophos'), @('^sepmasterservice$', 'Symantec Endpoint Protection'),
+            @('^(masvc|mfemms|mfefire|mcafeeframework)$', 'Trellix / McAfee'), @('^scsrvc$', 'Trellix Application Control (Solidcore)'),
+            @('^(ntrtscan|tmlisten|ds_agent)$', 'Trend Micro'), @('^avp', 'Kaspersky'), @('^(bdauxsrv|epsecurityservice|vsserv)$', 'Bitdefender'),
+            @('^sysmon(64)?$', 'Sysinternals Sysmon'), @('^(wazuhsvc|ossecsvc)$', 'Wazuh / OSSEC'), @('^splunkforwarder$', 'Splunk Universal Forwarder'),
+            @('^nxlog$', 'NXLog'), @('^winlogbeat$', 'Winlogbeat'), @('^velociraptor', 'Velociraptor'), @('^qualysagent$', 'Qualys Cloud Agent'),
+            @('^ir_agent$', 'Rapid7 Insight Agent'), @('^tenable nessus agent$', 'Tenable Nessus Agent'), @('^(hmpalertsvc)$', 'Sophos HitmanPro.Alert'),
+            @('^(wdnissvc|windefend)$', 'Microsoft Defender Antivirus'), @('^mpssvc$', 'Windows Defender Firewall')
+        )
+        foreach ($s in $svcAll) {
+            $n = "$($s.Name)".ToLower()
+            foreach ($a in $agents) {
+                if ($n -match $a[0]) { $null = $T.Add(@('Agent service', $a[1], ('{0} ({1})' -f $s.State, $s.StartMode), ('{0}: {1}' -f $s.Name, $s.PathName))); break }
+            }
+        }
+    } -SortBy @(0, 1)
+
+    Add-InventoryTable 'Security' 'Defender exclusions' @('Source', 'Type', 'Value') {
+        param($T)
+        if (Test-Cmd 'Get-MpPreference') {
+            try {
+                $p = Get-MpPreference -ErrorAction Stop
+                foreach ($n in @('ExclusionPath', 'ExclusionProcess', 'ExclusionExtension', 'ExclusionIpAddress')) {
+                    foreach ($v in @($p.$n)) { if ($v) { $null = $T.Add(@('Get-MpPreference', $n, "$v")) } }
+                }
+            } catch { }
+        }
+        foreach ($root in @('HKLM:\SOFTWARE\Microsoft\Windows Defender\Exclusions', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions')) {
+            foreach ($k in @('Paths', 'Processes', 'Extensions', 'IpAddresses')) {
+                foreach ($v in @(Get-RegValues "$root\$k")) { $null = $T.Add(@(($root -replace ':', ''), $k, $v.Name)) }
+            }
+        }
+    } -Note $adminNote
+
+    Add-InventoryTable 'Security' 'Certificates' @('Store', 'Subject', 'Issuer', 'Expires', 'Private key', 'Thumbprint') {
+        param($T)
+        foreach ($s in @('LocalMachine\My', 'LocalMachine\Root', 'LocalMachine\CA', 'LocalMachine\TrustedPublisher', 'LocalMachine\TrustedPeople', 'LocalMachine\Remote Desktop', 'CurrentUser\My')) {
+            foreach ($c in @(Get-ChildItem "Cert:\$s" -ErrorAction SilentlyContinue)) {
+                if (-not $c -or $c.PSIsContainer) { continue }
+                $null = $T.Add(@($s, $c.Subject, $c.Issuer, $c.NotAfter, $c.HasPrivateKey, $c.Thumbprint))
+            }
+        }
+    }
+
+    Add-InventoryTable 'Security' 'Event logs' @('Log', 'Max size (KB)', 'Entries', 'When full') {
+        param($T)
+        foreach ($l in @([Diagnostics.EventLog]::GetEventLogs())) {
+            $n = 'n/a'
+            try { $n = $l.Entries.Count } catch { }
+            $mk = ''
+            try { $mk = $l.MaximumKilobytes } catch { }
+            $null = $T.Add(@($l.Log, $mk, $n, "$($l.OverflowAction)"))
+        }
+    } -SortBy @(0)
+
+    # ------------------------------------------------------------
+    Write-SubBanner 'Devices'
+    # ------------------------------------------------------------
+    Add-InventoryTable 'Devices' 'Plug and Play devices' @('Device', 'Class', 'Manufacturer', 'Status', 'Device ID') {
+        param($T)
+        foreach ($d in @(Get-Wmi 'Win32_PnPEntity' | Where-Object { $_ })) {
+            $cls = "$($d.PNPClass)"
+            if (-not $cls) { $cls = "$($d.ClassGuid)" }
+            $null = $T.Add(@($d.Name, $cls, $d.Manufacturer, $d.Status, $d.PNPDeviceID))
+        }
+    } -SortBy @(1, 0)
+
+    Add-InventoryTable 'Devices' 'USB storage history' @('Device', 'Instance', 'Friendly name') {
+        param($T)
+        foreach ($d in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR' -ErrorAction SilentlyContinue)) {
+            foreach ($inst in @(Get-ChildItem $d.PSPath -ErrorAction SilentlyContinue)) {
+                $null = $T.Add(@($d.PSChildName, $inst.PSChildName, (Get-RegValue $inst.PSPath 'FriendlyName')))
+            }
+        }
+    }
+
+    Add-InventoryTable 'Devices' 'Volume shadow copies' @('ID', 'Volume', 'Created', 'Device object') {
+        param($T)
+        foreach ($s in @(Get-Wmi 'Win32_ShadowCopy' | Where-Object { $_ })) { $null = $T.Add(@($s.ID, $s.VolumeName, (ConvertFrom-WmiDate $s.InstallDate), $s.DeviceObject)) }
+    } -Note $adminNote
+
+    # ------------------------------------------------------------
+    Write-SubBanner 'Files and environment'
+    # ------------------------------------------------------------
+    Add-InventoryTable 'Files & environment' 'System PATH directories' @('Order', 'Directory', 'Exists', 'Writable by non-admins') {
+        param($T)
+        $n = 0
+        foreach ($d in @("$([Environment]::GetEnvironmentVariable('Path', 'Machine'))" -split ';')) {
+            if (-not $d.Trim()) { continue }
+            $n++
+            $x = [Environment]::ExpandEnvironmentVariables($d.Trim())
+            $ex = Test-Path -LiteralPath $x
+            $null = $T.Add(@($n, $d.Trim(), $ex, $(if ($ex) { (@(Get-WeakAcl $x) -join '; ') } else { '' })))
+        }
+    }
+
+    Add-InventoryTable 'Files & environment' 'Environment variables' @('Scope', 'Variable', 'Value') {
+        param($T)
+        foreach ($scope in @('Machine', 'User')) {
+            $e = [Environment]::GetEnvironmentVariables($scope)
+            foreach ($k in @($e.Keys)) { $null = $T.Add(@($scope, "$k", (Protect-Secret "$($e[$k])"))) }
+        }
+    } -SortBy @(0, 1)
+
+    Add-InventoryTable 'Files & environment' 'Credential stores and secret-bearing files (presence only)' @('Item', 'Location', 'Detail') {
+        param($T)
+        $sr = $env:SystemRoot
+        $fileInfo = { param($p) $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; if ($it) { '{0} bytes, modified {1}' -f $it.Length, (Format-InvCell $it.LastWriteTime) } else { 'present' } }
+        foreach ($f in @("$sr\Panther\Unattend.xml", "$sr\Panther\Unattend\Unattend.xml", "$sr\Panther\unattended.xml", "$sr\System32\sysprep\unattend.xml",
+                         "$sr\System32\sysprep\sysprep.xml", "$sr\System32\sysprep.inf", "$env:SystemDrive\unattend.xml", "$env:SystemDrive\autounattend.xml",
+                         "$env:SystemDrive\inetpub\wwwroot\web.config", "$sr\System32\inetsrv\config\applicationHost.config",
+                         "$sr\repair\SAM", "$sr\System32\config\RegBack\SAM", "$sr\System32\config\RegBack\SYSTEM")) {
+            if (Test-Path -LiteralPath $f) { $null = $T.Add(@('Sensitive file', $f, (& $fileInfo $f))) }
+        }
+        $gpp = Join-Path $env:ProgramData 'Microsoft\Group Policy\History'
+        foreach ($x in @(Get-ChildItem -Path $gpp -Recurse -Force -Include 'Groups.xml', 'Services.xml', 'ScheduledTasks.xml', 'DataSources.xml', 'Printers.xml', 'Drives.xml' -ErrorAction SilentlyContinue)) {
+            $has = [bool](Select-String -LiteralPath $x.FullName -Pattern 'cpassword="[^"]+' -Quiet -ErrorAction SilentlyContinue)
+            $null = $T.Add(@('Group Policy Preferences file', $x.FullName, $(if ($has) { 'cpassword PRESENT - decryptable with the published key (MS14-025)' } else { 'no cpassword' })))
+        }
+        try {
+            $acl = Get-Acl -LiteralPath "$sr\System32\config\SAM" -ErrorAction Stop
+            $rd = @($acl.Access | Where-Object { "$($_.IdentityReference)" -match '(?i)\\Users$' -and "$($_.FileSystemRights)" -match 'Read' })
+            $null = $T.Add(@('SAM hive ACL', "$sr\System32\config\SAM", $(if ($rd.Count) { 'BUILTIN\Users can READ the SAM hive (CVE-2021-36934)' } else { 'Users have no read access' })))
+        } catch { $null = $T.Add(@('SAM hive ACL', "$sr\System32\config\SAM", $(if ($script:IsAdmin) { 'ACL not readable' } else { 'ACL not readable by this account, so BUILTIN\Users has no read access' }))) }
+        $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+        $dp = Get-RegValue $wl 'DefaultPassword'
+        if ($null -ne $dp) { $null = $T.Add(@('Auto-logon password', ($wl -replace ':', ''), ('DefaultPassword value PRESENT ({0} chars, stored in cleartext)' -f "$dp".Length))) }
+        foreach ($k in @(@('HKLM:\SOFTWARE\RealVNC\WinVNC4', 'Password'), @('HKLM:\SOFTWARE\TightVNC\Server', 'Password'), @('HKLM:\SOFTWARE\ORL\WinVNC3', 'Password'),
+                         @('HKCU:\Software\ORL\WinVNC3', 'Password'), @('HKLM:\SYSTEM\CurrentControlSet\Services\SNMP\Parameters\ValidCommunities', $null))) {
+            if ($k[1]) {
+                if ($null -ne (Get-RegValue $k[0] $k[1])) { $null = $T.Add(@('VNC password', ($k[0] -replace ':', ''), "$($k[1]) value present")) }
+            } else {
+                $cnt = @(Get-RegValues $k[0]).Count
+                if ($cnt) { $null = $T.Add(@('SNMP communities', ($k[0] -replace ':', ''), "$cnt community string(s) configured")) }
+            }
+        }
+        foreach ($f in @("${env:ProgramFiles}\uvnc bvba\UltraVNC\ultravnc.ini", "${env:ProgramFiles(x86)}\uvnc bvba\UltraVNC\ultravnc.ini")) {
+            if ($f -and (Test-Path -LiteralPath $f)) { $null = $T.Add(@('VNC password', $f, 'UltraVNC configuration present (passwd / passwd2 keys)')) }
+        }
+        foreach ($k in @(Get-ChildItem 'HKCU:\Software\SimonTatham\PuTTY\Sessions' -ErrorAction SilentlyContinue)) {
+            $null = $T.Add(@('PuTTY saved session', $k.PSChildName, ('host {0}' -f (Get-RegValue $k.PSPath 'HostName'))))
+        }
+        foreach ($k in @(Get-ChildItem 'HKCU:\Software\Martin Prikryl\WinSCP 2\Sessions' -ErrorAction SilentlyContinue)) {
+            $pw = $null -ne (Get-RegValue $k.PSPath 'Password')
+            $null = $T.Add(@('WinSCP saved session', $k.PSChildName, ('host {0}{1}' -f (Get-RegValue $k.PSPath 'HostName'), $(if ($pw) { ', saved password PRESENT' } else { '' }))))
+        }
+        foreach ($k in @(Get-ChildItem 'HKCU:\Software\Microsoft\Terminal Server Client\Servers' -ErrorAction SilentlyContinue)) {
+            $null = $T.Add(@('RDP saved server', $k.PSChildName, ('user hint {0}' -f (Get-RegValue $k.PSPath 'UsernameHint'))))
+        }
+        $perUser = @(
+            @('PowerShell history', 'AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt'),
+            @('SSH private key', '.ssh\id_rsa'), @('SSH private key', '.ssh\id_ed25519'), @('SSH private key', '.ssh\id_ecdsa'), @('SSH private key', '.ssh\id_dsa'),
+            @('AWS credentials', '.aws\credentials'), @('Azure CLI token cache', '.azure\msal_token_cache.json'), @('Azure CLI tokens', '.azure\accessTokens.json'),
+            @('gcloud credentials', '.config\gcloud\credentials.db'), @('gcloud ADC', '.config\gcloud\application_default_credentials.json'),
+            @('Docker credentials', '.docker\config.json'), @('Kubernetes config', '.kube\config'), @('Git credential store', '.git-credentials'),
+            @('netrc', '_netrc'), @('netrc', '.netrc'),
+            @('Chrome saved logins', 'AppData\Local\Google\Chrome\User Data\Default\Login Data'),
+            @('Edge saved logins', 'AppData\Local\Microsoft\Edge\User Data\Default\Login Data'),
+            @('FileZilla sites', 'AppData\Roaming\FileZilla\sitemanager.xml'), @('FileZilla recent servers', 'AppData\Roaming\FileZilla\recentservers.xml'),
+            @('mRemoteNG connections', 'AppData\Roaming\mRemoteNG\confCons.xml')
+        )
+        foreach ($u in $profiles) {
+            foreach ($e in $perUser) {
+                $p = Join-Path $u.FullName $e[1]
+                if (Test-Path -LiteralPath $p) { $null = $T.Add(@($e[0], $p, (& $fileInfo $p))) }
+            }
+            foreach ($ff in @(Get-ChildItem -Path (Join-Path $u.FullName 'AppData\Roaming\Mozilla\Firefox\Profiles\*\logins.json') -Force -ErrorAction SilentlyContinue)) {
+                $null = $T.Add(@('Firefox saved logins', $ff.FullName, (& $fileInfo $ff.FullName)))
+            }
+            foreach ($d in @('AppData\Local\Microsoft\Credentials', 'AppData\Roaming\Microsoft\Credentials', 'AppData\Roaming\Microsoft\Vault', 'AppData\Local\Microsoft\Vault')) {
+                $p = Join-Path $u.FullName $d
+                $cnt = @(Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue).Count
+                if ($cnt) { $null = $T.Add(@('DPAPI credential blobs', $p, "$cnt item(s)")) }
+            }
+        }
+    } -SortBy @(0, 1) -Note 'Presence and size only - file contents and secret values are never read into the report.'
+
+    Add-InventoryTable 'Files & environment' 'Named pipes' @('Pipe') {
+        param($T)
+        foreach ($p in @([IO.Directory]::GetFiles('\\.\pipe\'))) { $null = $T.Add(@(($p -replace '^\\\\\.\\pipe\\', ''))) }
+    } -SortBy @(0)
+
+    $tot = 0
+    foreach ($tb in $script:Inventory) { $tot += @($tb.Rows).Count }
+    Write-Log ('  Enumerated {0} tables, {1} rows in total.' -f $script:Inventory.Count, $tot) 'SUCCESS'
+}
+
+
+# ============================================================
 #  SUMMARY & EXPORT
 # ============================================================
 
@@ -2767,34 +5478,52 @@ $counts = @{}
 foreach ($s in $order) { $counts[$s] = @($script:Findings | Where-Object { $_.Severity -eq $s }).Count }
 
 foreach ($s in $order) {
-    $lvl = switch ($s) { 'CRITICAL' { 'CRITICAL' } 'HIGH' { 'HIGH' } 'MEDIUM' { 'WARNING' } default { 'INFO' } }
-    Write-Log ('  {0,-9} : {1}' -f $s, $counts[$s]) $lvl
+    $lvl = $s
+    Write-Log ('  {0,-9} : {1}' -f $s, $counts[$s]) $lvl -Severity $s
 }
 Write-Log ('  {0,-9} : {1}' -f 'TOTAL', $script:Findings.Count)
 
 if ($script:Findings.Count -gt 0) {
     Write-SubBanner 'Findings by Severity'
     foreach ($s in $order) {
-        $lvl = switch ($s) { 'CRITICAL' { 'CRITICAL' } 'HIGH' { 'HIGH' } 'MEDIUM' { 'WARNING' } default { 'INFO' } }
+        $lvl = $s
         foreach ($f in ($script:Findings | Where-Object { $_.Severity -eq $s })) {
-            Write-Log ('  [{0,-8}] (phase {1,2}) {2}' -f $f.Severity, $f.Phase, $f.Title) $lvl
+            Write-Log ('  [{0,-8}] (phase {1,2}) {2}' -f $f.Severity, $f.Phase, $f.Title) $lvl -Severity $s
         }
     }
 }
+
+Write-BenchmarkScorecard
+$bench = Get-ControlScore @($script:Controls)
+$benchRisk = Get-RiskLevel $bench.Score
 
 # Machine-readable exports for the report pipeline.
 try {
     if (Test-Cmd 'ConvertTo-Json') {
         $payload = [pscustomobject]@{
-            tool        = "Amr's ATM Assessment"
-            version     = '2.0'
+            tool        = $script:ToolName
+            version     = $script:ToolVersion
+            mode        = $(if ($WindowsOnly) { 'windows-only' } else { 'atm' })
             host        = $env:COMPUTERNAME
             os          = "$((Get-OsInfo).Caption) $((Get-OsInfo).Version)"
             started     = $Timestamp
             redacted    = (-not $NoRedact)
             phasesRun   = $Phases
             counts      = $counts
+            benchmark   = [pscustomobject]@{
+                controls = $bench.Total
+                pass     = $bench.Pass
+                fail     = $bench.Fail
+                warn     = $bench.Warn
+                manual   = $bench.Manual
+                na       = $bench.NA
+                error    = $bench.Error
+                score    = $(if ($null -ne $bench.Score) { [Math]::Round($bench.Score, 1) } else { $null })
+                weighted = $(if ($null -ne $bench.Weighted) { [Math]::Round($bench.Weighted, 1) } else { $null })
+                risk     = $benchRisk
+            }
             findings    = $script:Findings
+            controls    = $script:Controls
         }
         $payload | ConvertTo-Json -Depth 6 | Set-Content -Path $JsonFile -Encoding UTF8
         Write-Log "  JSON findings : $JsonFile" 'SUCCESS'
@@ -2802,8 +5531,33 @@ try {
     $script:Findings | Select-Object Severity, Phase, Title, Asset, Detail, Evidence, Impact, Remediation, Ref, Observed |
         Export-Csv -Path $CsvFile -NoTypeInformation -Encoding UTF8
     Write-Log "  CSV findings  : $CsvFile" 'SUCCESS'
+    if ($script:Controls.Count) {
+        $script:Controls | Select-Object Id, Section, Title, Level, Severity, Status, Expected, Actual, Remediation, Ref, Rationale |
+            Export-Csv -Path $ControlsCsv -NoTypeInformation -Encoding UTF8
+        Write-Log "  CSV controls  : $ControlsCsv" 'SUCCESS'
+    }
 } catch {
     Write-Log "  Export failed: $($_.Exception.Message)" 'ERROR'
+}
+
+if ($script:Inventory.Count) {
+    try {
+        Export-Inventory -Dir $RunDir
+        Write-Log "  Enumeration   : $(Join-Path $RunDir 'enumeration.txt') (+ enumeration.json, enumeration\*.csv)" 'SUCCESS'
+    } catch {
+        Write-Log "  Enumeration export failed: $($_.Exception.Message)" 'ERROR'
+    }
+}
+
+if (-not $NoHtml) {
+    try {
+        Export-AssessmentHtml -Path $HtmlFile
+        Write-Log "  HTML report   : $HtmlFile" 'SUCCESS'
+        if ($OpenReport) { Start-Process $HtmlFile }
+    } catch {
+        Write-Log "  HTML report failed: $($_.Exception.Message)" 'ERROR'
+        Write-Log "$($_.ScriptStackTrace)" 'VERBOSE'
+    }
 }
 
 $summary = @"
@@ -2811,10 +5565,13 @@ $summary = @"
   Run directory : $RunDir
   Log           : $LogFile
   Findings      : $($script:Findings.Count)  (critical $($counts['CRITICAL']), high $($counts['HIGH']), medium $($counts['MEDIUM']), low $($counts['LOW']))
+  Baseline      : $(if ($script:Controls.Count) { '{0} controls, {1}% compliant ({2}% weighted), risk {3}' -f $bench.Total, (Format-Inv $bench.Score), (Format-Inv $bench.Weighted), $benchRisk } else { 'not run' })
+  Enumeration   : $(if ($script:Inventory.Count) { '{0} tables, {1} rows' -f $script:Inventory.Count, (@($script:Inventory | ForEach-Object { @($_.Rows).Count }) | Measure-Object -Sum).Sum } else { 'not run' })
+  Report        : $(if ($NoHtml) { 'skipped (-NoHtml)' } else { $HtmlFile })
   Completed     : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
 
   Reminder: this output directory may contain credential material. Move it to
-  encrypted storage and remove it from the terminal before you leave site.
+  encrypted storage and remove it from the $(if ($WindowsOnly) { 'host' } else { 'terminal' }) before you leave site.
 "@
 Write-Host $summary -ForegroundColor Green
 $script:Writer.WriteLine($summary)
